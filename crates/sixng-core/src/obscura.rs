@@ -60,6 +60,17 @@ impl Drop for SwitchGuard {
     }
 }
 
+// Compile-time proof that `SwitchGuard` is not `Send`: if it were, both
+// impls below would apply and the call would be ambiguous.
+const _: fn() = || {
+    trait AmbiguousIfSend<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+    <SwitchGuard as AmbiguousIfSend<_>>::check();
+};
+
 /// Set the switches for outfit exports started on this thread until the
 /// returned guard drops.
 pub fn enter(sw: Switches) -> SwitchGuard {
@@ -138,7 +149,7 @@ pub enum ChannelAction {
     /// The parent frame moved rigidly by this RAGE-space matrix `D` (new
     /// parent rest to old parent rest) and the joint's own frame is unchanged:
     /// rotation keys become `rot(D) * q`, translation keys `D * t`; scale keys
-    /// are dropped.
+    /// stay as they are (`D * T * R * S = T' * R' * S` for a rigid `D`).
     Rebase([f32; 16]),
     /// The parent or own frame changed by a scale or shear (for example the
     /// pruned, scaled `BM_*_Breast` parent): the native keys cannot be
@@ -162,15 +173,23 @@ pub struct SecondaryReport {
 /// Counts of the bust weight transfer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferReport {
-    /// Vertices of bust-garment primitives.
+    /// Vertices of bust-garment primitives. Each is counted once in
+    /// `transferred`, `opposite_side`, `non_breast_skin` or `no_skin`.
     pub garment_vertices: usize,
     /// Took the interpolated weights of the breast skin they cover.
     pub transferred: usize,
-    /// Rode a breast joint (native `SEC_` weight) but found no breast skin of
-    /// their side within [`BUST_TRANSFER_MAX_DIST`]; folded back to no-flag weights.
-    pub unmatched: usize,
     /// Closest skin carries breast weight of the other side only (left as no-flag).
     pub opposite_side: usize,
+    /// Closest skin carries no breast weight, for example a strap over the
+    /// sternum (left as no-flag).
+    pub non_breast_skin: usize,
+    /// No body skin within [`BUST_TRANSFER_MAX_DIST`] (left as no-flag).
+    pub no_skin: usize,
+    /// Of the bust-garment vertices not transferred, those that rode a breast
+    /// joint natively (a `SEC_` weight in the game): the game moved them with
+    /// the breast, but no breast skin of their side was found under them.
+    /// They are folded back to no-flag weights.
+    pub unmatched: usize,
     /// Non-skin vertices (garments, accessories) whose breast-joint weight was
     /// folded back to the joint the no-flag rig uses.
     pub folded: usize,
@@ -187,11 +206,16 @@ impl SecondaryReport {
             "garment_parts": self.garment_parts,
             "eligible_pair": self.eligible_pair,
             "transfer": {
-                "garment_vertices": t.garment_vertices, "transferred": t.transferred, "unmatched": t.unmatched,
-                "opposite_side": t.opposite_side, "folded": t.folded, "skipped_triangles": t.skipped_triangles,
+                "garment_vertices": t.garment_vertices, "transferred": t.transferred,
+                "opposite_side": t.opposite_side, "non_breast_skin": t.non_breast_skin, "no_skin": t.no_skin,
+                "unmatched": t.unmatched, "folded": t.folded, "skipped_triangles": t.skipped_triangles,
                 "max_distance_m": BUST_TRANSFER_MAX_DIST,
             },
-            "channel_plan": self.channel_plan.iter().map(|(j, a)| serde_json::json!({"joint": j, "action": match a { ChannelAction::Keep => "keep", ChannelAction::Rebase(_) => "rebase", ChannelAction::Drop => "drop" }})).collect::<Vec<_>>(),
+            // the plan lists the kept breast joints in rig order, as `kept_joints` does
+            "channel_plan": self.channel_plan.iter().enumerate().map(|(k, (j, a))| serde_json::json!({
+                "joint": self.kept_joints.get(k).cloned().unwrap_or_else(|| j.to_string()),
+                "action": match a { ChannelAction::Keep => "keep", ChannelAction::Rebase(_) => "rebase", ChannelAction::Drop => "drop" },
+            })).collect::<Vec<_>>(),
         })
     }
 }
@@ -260,8 +284,8 @@ pub fn apply_channel_plan(channels: &mut Vec<AnimChannel>, plan: &[(usize, Chann
             let d = Mat4::from_cols_array(d);
             match ch.path {
                 AnimPath::Scale => {
-                    dropped += 1;
-                    false
+                    kept += 1;
+                    true
                 }
                 AnimPath::Rotation => {
                     let qd = Quat::from_mat4(&d).normalize();
@@ -380,7 +404,8 @@ pub fn transfer_bust_weights(groups: &mut [NodeGroup], joints: &[Joint], roles: 
                 cur = joints[c].parent;
                 steps += 1;
             }
-            0
+            // a breast chain with no non-breast ancestor: leave the weight where it is
+            i as u16
         })
         .collect();
     let world_x = |name: &str| joints.iter().find(|j| base_name(&j.name) == name).map(|j| Mat4::from_cols_array(&j.bind).w_axis.x);
@@ -482,9 +507,15 @@ pub fn transfer_bust_weights(groups: &mut [NodeGroup], joints: &[Joint], roles: 
                                 new_w.push((v, acc));
                                 continue;
                             }
+                            // no usable skin weight at that point: treated like skin without breast weight
+                            rep.non_breast_skin += 1;
                         } else if t.left || t.right {
                             rep.opposite_side += 1;
+                        } else {
+                            rep.non_breast_skin += 1;
                         }
+                    } else {
+                        rep.no_skin += 1;
                     }
                     if rides {
                         rep.unmatched += 1;
@@ -948,8 +979,53 @@ mod tests {
         assert!(infl(&g[0].prims[0], 0).iter().all(|&(k, _)| is_breast(k)));
         assert_eq!(tr.transferred, 2);
         assert_eq!(tr.garment_vertices, 3);
+        assert_eq!((tr.opposite_side, tr.non_breast_skin, tr.no_skin), (0, 1, 0), "the strap is over the sternum");
+        assert_eq!(tr.transferred + tr.opposite_side + tr.non_breast_skin + tr.no_skin, tr.garment_vertices);
         assert_eq!(tr.folded, 3);
         assert_eq!(tr.unmatched, 0);
+    }
+
+    #[test]
+    fn searches_every_body_skin_primitive() {
+        // the breast patch sits in a second body-skin part; the first part has
+        // more breast-weighted vertices (unused by its triangles) but only the sternum
+        let (mut j, mut g, mut roles) = bust();
+        let skin = &g[0].prims[0];
+        let mut patch = prim("patch", skin.positions[..3].to_vec(), skin.joints.as_ref().unwrap()[..3].to_vec(), skin.weights.as_ref().unwrap()[..3].to_vec(), vec![0, 1, 2]);
+        patch.normals = None;
+        g[0].prims[0].indices = vec![5, 3, 4];
+        g.push(NodeGroup { name: "bodynipplesgen_fr1_000_regular_ws00_full".into(), prims: vec![patch] });
+        roles.push(PartRole::BodySkin);
+        let (_, sec) = simplify_rig_with_secondary(&mut g, &mut j, RigMode::BakedHelpers, Some(&roles));
+        let tr = sec.unwrap().transfer;
+        assert_eq!(tr.transferred, 2, "{tr:?}");
+        let top = &g[1].prims[0];
+        assert!(infl(top, 0).iter().any(|&(k, _)| is_breast_secondary(&j[k as usize].name)));
+    }
+
+    #[test]
+    fn garment_far_from_skin_is_reported_and_left_alone() {
+        let (mut j, mut g, roles) = bust();
+        // move the whole top 20 cm forward: no body skin within 5 cm
+        for p in &mut g[1].prims[0].positions {
+            p[1] -= 0.20;
+        }
+        let (j0, g0, _) = {
+            let (mut j0, mut g0, _) = bust();
+            for p in &mut g0[1].prims[0].positions {
+                p[1] -= 0.20;
+            }
+            simplify_rig_with(&mut g0, &mut j0, RigMode::BakedHelpers).unwrap();
+            (j0, g0, ())
+        };
+        let (_, sec) = simplify_rig_with_secondary(&mut g, &mut j, RigMode::BakedHelpers, Some(&roles));
+        let tr = sec.unwrap().transfer;
+        assert_eq!((tr.transferred, tr.no_skin, tr.unmatched), (0, 3, 1), "{tr:?}");
+        // every top vertex has the no-flag weights (by joint name)
+        let named = |j: &[Joint], p: &TriPrim, v: usize| { let mut x: Vec<(String, u8)> = infl(p, v).into_iter().map(|(k, w)| (j[k as usize].name.clone(), w)).collect(); x.sort(); x };
+        for v in 0..3 {
+            assert_eq!(named(&j, &g[1].prims[0], v), named(&j0, &g0[1].prims[0], v));
+        }
     }
 
     #[test]
@@ -1057,9 +1133,27 @@ mod tests {
             AnimChannel { joint: 2, path: AnimPath::Rotation, times: vec![0.0], values: vec![[0.0, 0.0, 0.0, 1.0]] },
             AnimChannel { joint: 0, path: AnimPath::Rotation, times: vec![0.0], values: vec![[0.0, 0.0, 0.0, 1.0]] },
         ];
-        assert_eq!(apply_channel_plan(&mut chans, &plan), (1, 1, 1));
-        assert_eq!(chans.len(), 3);
+        // (Full translation rebased; Full scale and Mid rotation kept as they are)
+        assert_eq!(apply_channel_plan(&mut chans, &plan), (2, 1, 0));
+        assert_eq!(chans.len(), 4);
         assert!((Vec3::new(chans[0].values[0][0], chans[0].values[0][1], chans[0].values[0][2]) - Vec3::new(0.0, 0.2, 0.0)).length() < 1e-6);
+        assert_eq!(chans[1].path, AnimPath::Scale);
+        // rebased rotation: the joint's world rotation equals the native one
+        let qd = Quat::from_rotation_z(0.3);
+        let d_rot = Mat4::from_quat(qd);
+        let q_native = Quat::from_rotation_x(0.2);
+        let mut rc = vec![AnimChannel { joint: 1, path: AnimPath::Rotation, times: vec![0.0], values: vec![[q_native.x, q_native.y, q_native.z, q_native.w]] }];
+        apply_channel_plan(&mut rc, &[(1, ChannelAction::Rebase(d_rot.to_cols_array()))]);
+        let q_new = Quat::from_xyzw(rc[0].values[0][0], rc[0].values[0][1], rc[0].values[0][2], rc[0].values[0][3]);
+        assert!(q_new.angle_between(qd * q_native) < 1e-5);
+        // dropped plan: every channel of that joint goes, other joints stay
+        let mut cd = vec![
+            AnimChannel { joint: 1, path: AnimPath::Rotation, times: vec![0.0], values: vec![[0.0, 0.0, 0.0, 1.0]] },
+            AnimChannel { joint: 1, path: AnimPath::Translation, times: vec![0.0], values: vec![[0.0, 0.1, 0.0, 0.0]] },
+            AnimChannel { joint: 0, path: AnimPath::Rotation, times: vec![0.0], values: vec![[0.0, 0.0, 0.0, 1.0]] },
+        ];
+        assert_eq!(apply_channel_plan(&mut cd, &plan_s), (0, 0, 2));
+        assert_eq!(cd.len(), 1);
         // native fallback (no plan): nothing touched
         let mut c2 = vec![AnimChannel { joint: 1, path: AnimPath::Rotation, times: vec![0.0], values: vec![[0.0, 0.0, 0.0, 1.0]] }];
         assert_eq!(apply_channel_plan(&mut c2, &[]), (0, 0, 0));

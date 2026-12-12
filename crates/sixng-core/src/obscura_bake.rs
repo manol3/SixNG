@@ -145,17 +145,6 @@ struct Prog {
     rig: &'static FullRig,
 }
 
-impl Prog {
-    fn json(&self) -> serde_json::Value {
-        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-        for o in &self.rig.outputs {
-            *kinds.entry(format!("kind{}_t{}", o.kind, o.t)).or_default() += 1;
-        }
-        serde_json::json!({"rig": self.path, "dictionary": self.dict, "group": self.group, "priority": self.priority, "outputs": kinds, "inputs": self.rig.inputs.len(),
-            "additive_blocks": [self.rig.additive_layout.1, self.rig.additive_layout.2]})
-    }
-}
-
 fn short(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
 }
@@ -171,8 +160,8 @@ struct Shared {
 
 struct PartPlan {
     name: String,
-    /// Bones its rigs read.
-    reads: HashSet<u32>,
+    /// Own joint name -> exported joint.
+    own_index: HashMap<u32, usize>,
     own: Vec<Bone>,
     own_hashes: Vec<u32>,
     identity: Vec<Prog>,
@@ -186,9 +175,11 @@ pub(crate) struct BakePlan {
     inputs: HashMap<u32, f32>,
     body_identity: Vec<Prog>,
     body_deform: Vec<Prog>,
-    /// Bones the shared stage reads.
-    shared_reads: HashSet<u32>,
     parts: Vec<PartPlan>,
+    /// Any part's own joint name -> exported joint (the first part's).
+    global_own: HashMap<u32, usize>,
+    /// Exported joints left out of the bake (attached accessories).
+    excluded: Vec<bool>,
     /// The run-time rigs of the body and of every part in one order (group,
     /// priority, path): `None` runs `body_deform[i]`, `Some(p)` runs
     /// `parts[p].deform[i]`.
@@ -255,7 +246,7 @@ fn dict_of_rest_path(p: &str) -> &'static str {
 }
 
 /// Build the plan from the captured parts and the merged skeleton.
-pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints: &[Joint], sw: BakeSwitches) -> Result<BakePlan, String> {
+pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints: &[Joint], attached_roots: &[String], sw: BakeSwitches) -> Result<BakePlan, String> {
     let mut caps = take_captures();
     if caps.is_empty() {
         return Err("--bake-rigs: no ped part with the shared skeleton in this outfit".into());
@@ -308,7 +299,7 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
     // levels and are left out. A rig that writes joints of the shared
     // skeleton and none of its part's own runs once, on the shared skeleton.
     // rows: (priority, group index, path, dictionary, group, owner part or None)
-    let mut rows: Vec<(i32, usize, String, String, String, Option<usize>)> = Vec::new();
+    let mut rows: Vec<(i32, usize, usize, String, String, String, Option<usize>)> = Vec::new();
     let mut lod_variants: BTreeSet<String> = BTreeSet::new();
     let mut parts = Vec::new();
     let mut part_reports = Vec::new();
@@ -375,7 +366,7 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
                 }
                 mine.insert(e.rig.clone());
                 listed.insert(e.rig.clone());
-                rows.push((e.priority, gix, e.rig.clone(), e.dictionary.clone(), e.group.clone(), Some(pi)));
+                rows.push((e.priority, gix, rows.len(), e.rig.clone(), e.dictionary.clone(), e.group.clone(), Some(pi)));
             }
         }
         // rigs SixNG runs at rest that the part's rig sets do not list (the
@@ -385,27 +376,29 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
         for p in &c.rest_garment {
             if !mine.contains(p) {
                 rest_extra.push(short(p).to_string());
-                rows.push((if p.contains("Surface") { 1999 } else { 2499 }, 0, p.clone(), dict_of_rest_path(p).into(), "identity (SixNG rest)".into(), Some(pi)));
+                rows.push((if p.contains("Surface") { 1999 } else { 2499 }, 0, rows.len(), p.clone(), dict_of_rest_path(p).into(), "identity (SixNG rest)".into(), Some(pi)));
             }
         }
         part_reports.push(serde_json::json!({"part": c.name, "rig_sets": hashes.len(), "rig_sets_missing": missing_sets, "inherited_from": inherited, "sixng_rest_rigs_not_in_rig_sets": rest_extra}));
         let own_hashes = c.own.iter().map(|b| joaat(&b.name)).collect();
-        parts.push(PartPlan { name: c.name, reads: HashSet::new(), own: c.own, own_hashes, identity: Vec::new(), deform: Vec::new(), map });
+        let own_index = c.own.iter().enumerate().map(|(k, b)| (joaat(&b.name), map[c.ped.len() + k] as usize)).collect();
+        parts.push(PartPlan { name: c.name, own_index, own: c.own, own_hashes, identity: Vec::new(), deform: Vec::new(), map });
     }
     // the body rigs SixNG runs at rest, when no rig set lists them
     let mut body_extra = Vec::new();
     for (d, p) in &rest_body {
         if !listed.contains(p) {
             body_extra.push(short(p).to_string());
-            rows.push((if p.contains("Body_Shapes") { 1500 } else { 0 }, 0, p.clone(), d.clone(), "identity (SixNG rest)".into(), None));
+            rows.push((if p.contains("Body_Shapes") { 1500 } else { 0 }, 0, rows.len(), p.clone(), d.clone(), "identity (SixNG rest)".into(), None));
         }
     }
     // load, place, deduplicate: a rig listed twice for one owner runs once,
     // at its later place (the surface rigs listed in `identity` and again in
     // `deformation[2]`)
-    rows.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    // ties in priority keep the rig sets' listing order
+    rows.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
     let mut placed: Vec<(i32, usize, String, Option<usize>, Prog)> = Vec::new();
-    for (pr, gix, path, dict, group, owner) in rows {
+    for (pr, gix, _, path, dict, group, owner) in rows {
         let prog = match load(game, &dict, &path, &group, pr, &mut skipped) {
             Ok(Some(x)) => x,
             Ok(None) => continue,
@@ -435,8 +428,8 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
     let mut body_deform: Vec<Prog> = Vec::new();
     let mut schedule: Vec<(Option<usize>, usize)> = Vec::new();
     let mut schedule_report = Vec::new();
-    for (pr, _, path, owner, prog) in placed {
-        schedule_report.push(serde_json::json!([pr, prog.group, short(&path), owner.map_or("shared", |pi| parts[pi].name.as_str()), prog.dict]));
+    for (_, _, path, owner, prog) in placed {
+        schedule_report.push(serde_json::json!([prog.priority, prog.group, short(&path), owner.map_or("shared", |pi| parts[pi].name.as_str()), prog.dict]));
         match owner {
             None => {
                 body_deform.push(prog);
@@ -448,10 +441,54 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
             }
         }
     }
-    for part in parts.iter_mut() {
-        part.reads = part.deform.iter().flat_map(|p| p.rig.inputs.iter().filter(|e| e.kind == 3 && e.t <= 2).map(|e| e.hash)).collect();
-    }
     body_identity.clear();
+    // a rig that reads a bone this person does not have: skipped, and
+    // reported, only when nothing it writes reaches a skinned joint (or an
+    // ancestor of one) or a later rig; otherwise the export stops
+    let mut matters = vec![false; joints.len()];
+    for g in groups {
+        for pr in &g.prims {
+            for (js, ws) in [(&pr.joints, &pr.weights), (&pr.joints1, &pr.weights1)].into_iter().filter_map(|(j, w)| j.as_ref().zip(w.as_ref())) {
+                for (j, w) in js.iter().zip(ws).flat_map(|(a, b)| a.iter().zip(b)) {
+                    let mut k = Some(*j as usize);
+                    while let Some(x) = k.filter(|&x| *w > 0 && x < joints.len() && !matters[x]) {
+                        matters[x] = true;
+                        k = joints[x].parent;
+                    }
+                }
+            }
+        }
+    }
+    let shared_matters = |i: usize| parts.iter().any(|p| matters.get(p.map[i] as usize).copied().unwrap_or(false));
+    let own_matters = |h: u32| parts.iter().any(|p| p.own_index.get(&h).is_some_and(|&m| matters.get(m).copied().unwrap_or(false)));
+    let mut available: HashSet<u32> = shared.hashes.iter().copied().chain(parts.iter().flat_map(|p| p.own_index.keys().copied())).collect();
+    let prog_of = |&(owner, i): &(Option<usize>, usize)| -> &Prog {
+        match owner {
+            None => &body_deform[i],
+            Some(pi) => &parts[pi].deform[i],
+        }
+    };
+    let mut keep = vec![true; schedule.len()];
+    let mut missing_report = Vec::new();
+    for si in 0..schedule.len() {
+        let p = prog_of(&schedule[si]);
+        let missing: Vec<u32> = p.rig.inputs.iter().filter(|e| e.kind == 3 && e.t <= 2 && !available.contains(&e.hash)).map(|e| e.hash).collect();
+        let outs: Vec<u32> = p.rig.outputs.iter().filter(|e| e.t <= 2).map(|e| e.hash).collect();
+        if !missing.is_empty() {
+            let reaches_mesh = outs.iter().any(|&h| shared.by_hash.get(&h).is_some_and(|&i| shared_matters(i)) || own_matters(h));
+            let read_later = schedule[si + 1..].iter().any(|st| prog_of(st).rig.inputs.iter().any(|e| e.kind == 3 && outs.contains(&e.hash)));
+            let what = format!("{} reads absent bone(s) {}", short(&p.path), missing.iter().map(|h| format!("{h:08x}")).collect::<Vec<_>>().join(", "));
+            if reaches_mesh || read_later {
+                errors.push(format!("{what}, and its output moves skinned joints or later rigs"));
+            } else {
+                keep[si] = false;
+                missing_report.push(format!("{what}; it moves no skinned joint and no later rig reads it: skipped"));
+                continue;
+            }
+        }
+        available.extend(outs);
+    }
+    let schedule: Vec<(Option<usize>, usize)> = schedule.iter().zip(&keep).filter(|(_, &k)| k).map(|(s, _)| *s).collect();
     if !errors.is_empty() {
         errors.sort();
         errors.dedup();
@@ -467,6 +504,63 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
             if let Some(b) = baked.get_mut(m as usize) {
                 *b = true;
             }
+        }
+    }
+    // accessories `attach_accessories` hung on a ped joint after the merge
+    // (watches) follow it rigidly, as in the normal export
+    let mut excluded = vec![false; joints.len()];
+    for j in 0..joints.len() {
+        let mut a = Some(j);
+        let mut guard = 0;
+        while let Some(x) = a.filter(|&x| x < joints.len() && guard <= joints.len()) {
+            if attached_roots.iter().any(|r| *r == joints[x].name) {
+                excluded[j] = true;
+                break;
+            }
+            a = joints[x].parent;
+            guard += 1;
+        }
+        if excluded[j] {
+            baked[j] = false;
+        }
+    }
+    // a part's own joints (garment, accessory) are baked only where a rig
+    // writes them or one of their ancestors; the others ride their parent in
+    // bind pose, as SixNG poses untouched own joints at rest
+    let shared_m: HashSet<usize> = parts.iter().flat_map(|p| p.map[..shared.hashes.len()].iter().map(|&m| m as usize)).collect();
+    let mut driven = vec![false; joints.len()];
+    for &(owner, i) in &schedule {
+        let p = match owner {
+            None => &body_deform[i],
+            Some(pi) => &parts[pi].deform[i],
+        };
+        for e in p.rig.outputs.iter().filter(|e| e.t <= 2) {
+            let m = owner.and_then(|pi| parts[pi].own_index.get(&e.hash).copied()).or_else(|| parts.iter().find_map(|q| q.own_index.get(&e.hash).copied()));
+            if let Some(m) = m.filter(|&m| m < joints.len()) {
+                driven[m] = true;
+            }
+        }
+    }
+    let mut rigid_own = 0;
+    for j in 0..joints.len() {
+        if !baked[j] || shared_m.contains(&j) {
+            continue;
+        }
+        let mut a = Some(j);
+        let mut hit = false;
+        let mut guard = 0;
+        while let Some(x) = a.filter(|&x| x < joints.len() && !shared_m.contains(&x) && guard <= joints.len()) {
+            if driven[x] {
+                hit = true;
+                break;
+            }
+            a = joints[x].parent;
+            guard += 1;
+        }
+        if !hit {
+            baked[j] = false;
+            excluded[j] = true;
+            rigid_own += 1;
         }
     }
     let kept = kept_skeleton(joints);
@@ -500,6 +594,9 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
     for s in &skipped {
         warnings.push(format!("--bake-rigs: skipped {} ({})", s["rig"].as_str().unwrap_or(""), s["reason"].as_str().unwrap_or("")));
     }
+    for m in &missing_report {
+        warnings.push(format!("--bake-rigs: {m}"));
+    }
     let report = serde_json::json!({
         "legacy": sw.legacy,
         "schedule": schedule_report,
@@ -512,10 +609,17 @@ pub(crate) fn plan(game: &Path, groups: &[NodeGroup], maps: &[Vec<u16>], joints:
         "reparented_joints": bake_parent.iter().filter(|p| p.is_some()).count(),
         "kept_skel_joints": kept.iter().filter(|&&k| k).count(),
         "skel_joints_baked_as_helpers": skel_baked,
+        "joints_left_rigid": {"attached_accessories_and_own_joints_no_rig_moves": excluded.iter().filter(|&&x| x).count(), "own_joints_no_rig_moves": rigid_own},
+        "rigs_reading_absent_bones": missing_report,
         "unbaked_joints_under_helpers": loose,
     });
-    let shared_reads = body_identity.iter().chain(&body_deform).flat_map(|p| p.rig.inputs.iter().filter(|e| e.kind == 3 && e.t <= 2).map(|e| e.hash)).collect();
-    Ok(BakePlan { shared, inputs: first_inputs, body_identity, body_deform, shared_reads, parts, schedule, bake_parent, kept, report, warnings })
+        let mut global_own: HashMap<u32, usize> = HashMap::new();
+    for p in &parts {
+        for (&h, &m) in &p.own_index {
+            global_own.entry(h).or_insert(m);
+        }
+    }
+    Ok(BakePlan { shared, inputs: first_inputs, body_identity, body_deform, parts, global_own, excluded, schedule, bake_parent, kept, report, warnings })
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +750,9 @@ struct Frame {
     world: Vec<Option<Trs>>,
     conflicts: Vec<String>,
     skel_written: BTreeSet<String>,
+    /// Rigs of one priority writing one channel differently (they run in
+    /// the rig sets' listing order).
+    overlaps: BTreeSet<String>,
 }
 
 impl BakePlan {
@@ -678,59 +785,53 @@ impl BakePlan {
         let mut from: Vec<usize> = vec![usize::MAX; joints.len()];
         let mut conflicts = Vec::new();
         let mut skel_written = BTreeSet::new();
-        // 1. each part's rest chain on its own copy, as SixNG runs it at
-        // rest: its own joints, and shared joints it leaves different (which
-        // the merge split into their own exported copies) as overrides
-        let mut own_maps: Vec<HashMap<u32, Trs>> = Vec::with_capacity(self.parts.len());
-        let mut overrides: Vec<HashMap<u32, Trs>> = Vec::with_capacity(self.parts.len());
+        // 1. one joint namespace, as on the game's one skeleton: the shared
+        // joints, then every part's own joints stored per exported joint (two
+        // garments' `GM_U01_` joints that merged are one joint), readable and
+        // writable by any rig; a part's own joints come first for its rigs.
+        // Outputs to names that are no joint stay per part (per stage for
+        // the shared rigs) for later rigs.
+        let n = sh.hashes.len();
+        let mut own_store: HashMap<usize, Trs> = HashMap::new();
         for part in &self.parts {
-            let mut ps = st.clone();
             for (k, b) in part.own.iter().enumerate() {
+                let m = part.map[n + k] as usize;
                 let h = part.own_hashes[k];
-                let l = ps.locals.entry(h).or_insert((b.translation, b.rotation, b.scale));
-                if !sh.by_hash.contains_key(&h) {
-                    if let Some(kv) = keys.get(&h) {
-                        set(l, kv);
-                    }
-                }
-            }
-            let own_set: HashSet<u32> = part.own_hashes.iter().copied().collect();
-            let known = |h: u32| sh.by_hash.contains_key(&h) || own_set.contains(&h);
-            for p in &part.identity {
-                run(p, &mut ps, &known, tally, false)?;
-            }
-            let mut ov = HashMap::new();
-            let mut own = HashMap::new();
-            for (h, v) in ps.locals {
-                match st.locals.get(&h) {
-                    Some(base) if !own_set.contains(&h) => {
-                        if *base != v {
-                            ov.insert(h, v);
+                own_store.entry(m).or_insert_with(|| {
+                    let mut l = (b.translation, b.rotation, b.scale);
+                    if !sh.by_hash.contains_key(&h) {
+                        if let Some(kv) = keys.get(&h) {
+                            set(&mut l, kv);
                         }
                     }
-                    _ => {
-                        own.insert(h, v);
-                    }
-                }
+                    l
+                });
             }
-            for (h, v) in ps.floats {
-                st.floats.entry(h).or_insert(v);
-            }
-            own_maps.push(own);
-            overrides.push(ov);
         }
-        // 2. every run-time rig, body and parts, in one order on one shared
-        // layer, as the game runs them on one skeleton
+        let mut virt: Vec<HashMap<u32, Trs>> = vec![HashMap::new(); self.parts.len()];
         let mut shared_virtual: HashMap<u32, Trs> = HashMap::new();
-        for &(owner, i) in &self.schedule {
+        // 2. every run-time rig, body and parts, in one order; two rigs of
+        // one priority that write one channel differently conflict (their
+        // order is not defined)
+        let mut last: HashMap<(bool, usize, u8), (i32, usize, [f32; 4])> = HashMap::new();
+        let mut overlaps: BTreeSet<String> = BTreeSet::new();
+        for (step, &(owner, i)) in self.schedule.iter().enumerate() {
             let p = match owner {
                 None => &self.body_deform[i],
                 Some(pi) => &self.parts[pi].deform[i],
             };
+            // where a name lives for this rig: shared joint, own store slot, or virtual
+            let slot = |h: u32| -> Option<usize> { owner.and_then(|pi| self.parts[pi].own_index.get(&h).copied()).or_else(|| self.global_own.get(&h).copied()) };
             let get = |h: u32| -> Option<Trs> {
+                if let Some(v) = st.locals.get(&h) {
+                    return Some(*v);
+                }
+                if let Some(m) = slot(h) {
+                    return own_store.get(&m).copied();
+                }
                 match owner {
-                    None => st.locals.get(&h).or_else(|| shared_virtual.get(&h)).copied(),
-                    Some(pi) => overrides[pi].get(&h).or_else(|| st.locals.get(&h)).or_else(|| own_maps[pi].get(&h)).or_else(|| shared_virtual.get(&h)).copied(),
+                    Some(pi) => virt[pi].get(&h).or_else(|| shared_virtual.get(&h)).copied(),
+                    None => shared_virtual.get(&h).copied(),
                 }
             };
             let mut tmp = State { locals: HashMap::new(), floats: std::mem::take(&mut st.floats) };
@@ -739,37 +840,48 @@ impl BakePlan {
                     tmp.locals.insert(e.hash, v);
                 }
             }
-            let own_set: Option<HashSet<u32>> = owner.map(|pi| self.parts[pi].own_hashes.iter().copied().collect());
-            let known = |h: u32| sh.by_hash.contains_key(&h) || own_set.as_ref().is_some_and(|o| o.contains(&h));
+            let known = |h: u32| sh.by_hash.contains_key(&h) || slot(h).is_some();
             let res = run(p, &mut tmp, &known, tally, probe);
             st.floats = std::mem::take(&mut tmp.floats);
             res?;
             for e in p.rig.outputs.iter().filter(|e| e.t <= 2) {
                 let Some(&v) = tmp.locals.get(&e.hash) else { continue };
-                match owner {
-                    None if sh.by_hash.contains_key(&e.hash) => {
-                        st.locals.insert(e.hash, v);
-                    }
-                    None => {
-                        shared_virtual.insert(e.hash, v);
-                    }
-                    Some(pi) => {
-                        if own_set.as_ref().is_some_and(|o| o.contains(&e.hash)) || !sh.by_hash.contains_key(&e.hash) {
-                            own_maps[pi].insert(e.hash, v);
-                        } else if let Some(o) = overrides[pi].get_mut(&e.hash) {
-                            *o = v;
-                        } else {
-                            st.locals.insert(e.hash, v);
+                let key = match (sh.by_hash.get(&e.hash), slot(e.hash)) {
+                    (Some(&i), _) => Some((false, i, e.t)),
+                    (None, Some(m)) => Some((true, m, e.t)),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    let val: [f32; 4] = match e.t {
+                        0 => [v.0[0], v.0[1], v.0[2], 0.0],
+                        1 => v.1,
+                        _ => [v.2[0], v.2[1], v.2[2], 0.0],
+                    };
+                    if let Some(&(pr, st0, old)) = last.get(&key) {
+                        let diff = if e.t == 1 { angle_deg(old, val) > 0.05 } else { (0..3).any(|k| (old[k] - val[k]).abs() > 1e-4) };
+                        if pr == p.priority && st0 != step && diff {
+                            let name = joints.iter().find(|j| joaat(&j.name) == e.hash).map_or(format!("{:08x}", e.hash), |j| j.name.clone());
+                            overlaps.insert(format!("{name} channel {} at priority {}: {}", e.t, pr, short(&p.path)));
                         }
                     }
+                    last.insert(key, (p.priority, step, val));
+                }
+                if sh.by_hash.contains_key(&e.hash) {
+                    st.locals.insert(e.hash, v);
+                } else if let Some(m) = slot(e.hash) {
+                    own_store.insert(m, v);
+                } else {
+                    match owner {
+                        Some(pi) => virt[pi].insert(e.hash, v),
+                        None => shared_virtual.insert(e.hash, v),
+                    };
                 }
             }
         }
         let differ = |a: &Trs, b: &Trs| (0..3).any(|k| (a.0[k] - b.0[k]).abs() > 1e-4 || (a.2[k] - b.2[k]).abs() > 1e-4) || angle_deg(a.1, b.1) > 0.05;
         // 3. model transforms, as `pose_chain` and `garment_chain_full`
-        let n = sh.hashes.len();
         for (pi, part) in self.parts.iter().enumerate() {
-            let shared_local = |i: usize| -> Trs { overrides[pi].get(&sh.hashes[i]).copied().unwrap_or_else(|| st.locals[&sh.hashes[i]]) };
+            let shared_local = |i: usize| -> Trs { st.locals[&sh.hashes[i]] };
             let mut model: Vec<Trs> = Vec::with_capacity(n);
             for i in 0..n {
                 let local = sh.attached.get(&i).copied().unwrap_or_else(|| shared_local(i));
@@ -782,7 +894,7 @@ impl BakePlan {
             }
             let mut own_model: Vec<Option<Trs>> = vec![None; part.own.len()];
             for (k, b) in part.own.iter().enumerate() {
-                let local = own_maps[pi][&part.own_hashes[k]];
+                let local = own_store[&(part.map[n + k] as usize)];
                 own_model[k] = match b.parent.map(|p| p as usize) {
                     None => b.parent_hash.and_then(|h| sh.by_hash.get(&h).copied()).map(|pi| bs::compose(model[pi], local)),
                     Some(p) if p < k => own_model[p].map(|pm| bs::compose(pm, local)),
@@ -792,7 +904,7 @@ impl BakePlan {
             for (k, &m) in part.map.iter().enumerate() {
                 let m = m as usize;
                 let Some(v) = (if k < n { Some(model[k]) } else { own_model[k - n] }) else { continue };
-                if m >= joints.len() {
+                if m >= joints.len() || self.excluded[m] {
                     continue;
                 }
                 if k < n && is_skel(&joints[m].name) && keys.get(&sh.hashes[k]).is_none() {
@@ -816,7 +928,7 @@ impl BakePlan {
                 }
             }
         }
-        Ok(Frame { world, conflicts, skel_written })
+        Ok(Frame { world, conflicts, skel_written, overlaps })
     }
 
     /// The default-pose check of the plan's stop point 2: each run-time rig
@@ -883,7 +995,7 @@ impl BakePlan {
             "worst_joint_matrix_gap": worst_joint.0, "worst_joint": worst_joint.1,
             "worst_vertex_mm": worst_vertex * 1000.0,
             "vertex_mm_per_part": per_part,
-            "conflicts": f.conflicts, "skel_joints_written": f.skel_written,
+            "conflicts": f.conflicts, "skel_joints_written": f.skel_written, "same_priority_overlaps": f.overlaps,
         }))
     }
 
@@ -949,6 +1061,7 @@ impl BakePlan {
         let (mut skel_gap, mut shear) = (0f32, 0f32);
         let mut conflicts: BTreeSet<String> = BTreeSet::new();
         let mut skel_written: BTreeSet<String> = BTreeSet::new();
+        let mut overlaps: BTreeSet<String> = BTreeSet::new();
         for &t in &times {
             // the clip's values at t, by bone and by joint
             let mut keys: HashMap<u32, [Option<[f32; 4]>; 3]> = HashMap::new();
@@ -966,6 +1079,7 @@ impl BakePlan {
             let f = self.eval(&keys, joints, &mut tally, false)?;
             conflicts.extend(f.conflicts);
             skel_written.extend(f.skel_written);
+            overlaps.extend(f.overlaps);
             // glTF forward kinematics of the written skeleton for SKEL_ joints
             let mut gw: Vec<Option<[f32; 16]>> = vec![None; joints.len()];
             for &j in &order {
@@ -1039,6 +1153,7 @@ impl BakePlan {
             "zero_float_inputs": zero_floats,
             "zero_facial_inputs": tally.zero_controls,
             "skel_joints_written_by_rigs": skel_written,
+            "same_priority_overlaps": overlaps,
             "identity_rigs_reading_clip_keyed_bones": identity_reads_keyed,
         }))
     }
@@ -1242,34 +1357,42 @@ mod tests {
         assert!(err.contains("input kind 7"), "{err}");
     }
 
-    /// One shared root and one garment helper `GM_X` under it, in two
-    /// parts; each part's rig writes `GM_X`'s translation.
-    fn two_part_plan(a: [f32; 3], b: [f32; 3]) -> (BakePlan, Vec<Joint>) {
-        let root = bone(0, "SKEL_ROOT", None, ID, ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]), None);
-        let gm = |i| bone(i, "GM_X", None, ID, ([0.0, 0.0, 0.1], [0.0, 0.0, 0.0, 1.0], [1.0; 3]), Some(joaat("SKEL_ROOT")));
+    /// A shared root and spine and one garment helper `GM_X` in two parts,
+    /// merged into one exported joint; each part's rig (priority 1) writes
+    /// `GM_X`'s translation. `spine_b` hangs part b's `GM_X` from the spine.
+    fn two_part_plan(a: [f32; 3], b: [f32; 3], spine_b: bool) -> (BakePlan, Vec<Joint>) {
+        let gm = |i, parent: &str| bone(i, "GM_X", None, ID, ([0.0, 0.0, 0.1], [0.0, 0.0, 0.0, 1.0], [1.0; 3]), Some(joaat(parent)));
         let writer = |path: &str, v: [f32; 3]| prog(path, blob(&[], &[(0, 3, 0, joaat("GM_X"))], 4, &[vec3(0, v)]));
+        let mut spine_bind = ID;
+        spine_bind[14] = 0.2;
+        let clean = |t: [f32; 3]| (t, [0.0, 0.0, 0.0, 1.0], [1.0; 3]);
         let shared = Shared {
-            hashes: vec![joaat("SKEL_ROOT")],
-            by_hash: [(joaat("SKEL_ROOT"), 0)].into_iter().collect(),
-            binds: vec![ID],
-            clean: vec![([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])],
-            parent: vec![None],
+            hashes: vec![joaat("SKEL_ROOT"), joaat("SKEL_Spine")],
+            by_hash: [(joaat("SKEL_ROOT"), 0), (joaat("SKEL_Spine"), 1)].into_iter().collect(),
+            binds: vec![ID, spine_bind],
+            clean: vec![clean([0.0; 3]), clean([0.0, 0.0, 0.2])],
+            parent: vec![None, Some(0)],
             attached: HashMap::new(),
         };
-        let part = |name: &str, v: [f32; 3]| PartPlan { name: name.into(), reads: HashSet::new(), own: vec![gm(0)], own_hashes: vec![joaat("GM_X")], identity: vec![], deform: vec![writer(name, v)], map: vec![0, 1] };
+        let part = |name: &str, v: [f32; 3], parent: &str| PartPlan { name: name.into(), own_index: [(joaat("GM_X"), 2)].into_iter().collect(), own: vec![gm(0, parent)], own_hashes: vec![joaat("GM_X")], identity: vec![], deform: vec![writer(name, v)], map: vec![0, 1, 2] };
         let mut gmb = ID;
         gmb[14] = 0.1;
-        let joints = vec![Joint { name: "SKEL_ROOT".into(), parent: None, bind: ID, pose: None }, Joint { name: "GM_X".into(), parent: Some(0), bind: gmb, pose: None }];
+        let joints = vec![
+            Joint { name: "SKEL_ROOT".into(), parent: None, bind: ID, pose: None },
+            Joint { name: "SKEL_Spine".into(), parent: Some(0), bind: spine_bind, pose: None },
+            Joint { name: "GM_X".into(), parent: Some(0), bind: gmb, pose: None },
+        ];
         let plan = BakePlan {
             shared,
             inputs: HashMap::new(),
             body_identity: vec![],
             body_deform: vec![],
-            shared_reads: HashSet::new(),
-            parts: vec![part("top", a), part("jacket", b)],
+            parts: vec![part("top", a, "SKEL_ROOT"), part("jacket", b, if spine_b { "SKEL_Spine" } else { "SKEL_ROOT" })],
+            global_own: [(joaat("GM_X"), 2)].into_iter().collect(),
+            excluded: vec![false; 3],
             schedule: vec![(Some(0), 0), (Some(1), 0)],
-            bake_parent: vec![None, Some(0)],
-            kept: vec![true, false],
+            bake_parent: vec![None, None, Some(0)],
+            kept: vec![true, true, false],
             report: serde_json::Value::Null,
             warnings: vec![],
         };
@@ -1299,26 +1422,36 @@ mod tests {
     }
 
     #[test]
-    fn parts_writing_one_joint_differently_fail_loudly() {
-        let (plan, joints) = two_part_plan([0.0, 0.0, 0.1], [0.0, 0.0, 0.2]);
+    fn parts_placing_one_joint_differently_fail_loudly() {
+        let (plan, joints) = two_part_plan([0.0, 0.0, 0.1], [0.0, 0.0, 0.1], true);
+        let err = plan.bake_clip(&joints, &mut root_turn()).unwrap_err();
+        assert!(err.contains("GM_X (top against jacket"), "{err}");
+    }
+
+    #[test]
+    fn two_rigs_of_one_priority_on_one_joint_are_reported_and_run_in_order() {
+        let (plan, joints) = two_part_plan([0.0, 0.0, 0.1], [0.0, 0.0, 0.2], false);
         let mut ch = root_turn();
-        let err = plan.bake_clip(&joints, &mut ch).unwrap_err();
-        assert!(err.contains("GM_X") && err.contains("differently"), "{err}");
+        let rep = plan.bake_clip(&joints, &mut ch).unwrap();
+        assert!(rep["same_priority_overlaps"][0].as_str().unwrap().contains("GM_X channel 0 at priority 1"), "{rep}");
+        // the later rig in the listing wins, as on the game's one skeleton
+        let t = ch.iter().find(|c| c.joint == 2 && c.path == AnimPath::Translation).unwrap();
+        assert!((t.values[0][2] - 0.2).abs() < 1e-6, "{:?}", t.values);
     }
 
     #[test]
     fn baked_channels_reproduce_the_rig_result_under_the_skel_parent() {
-        let (plan, joints) = two_part_plan([0.05, 0.0, 0.1], [0.05, 0.0, 0.1]);
+        let (plan, joints) = two_part_plan([0.05, 0.0, 0.1], [0.05, 0.0, 0.1], false);
         let mut ch = root_turn();
         let rep = plan.bake_clip(&joints, &mut ch).unwrap();
         assert_eq!(rep["baked_joints"], 1);
         assert_eq!(rep["frames"], 2);
         // the root keeps the clip's channel; GM_X gets three, constant here
         assert_eq!(ch.iter().filter(|c| c.joint == 0).count(), 1);
-        let t = ch.iter().find(|c| c.joint == 1 && c.path == AnimPath::Translation).unwrap();
+        let t = ch.iter().find(|c| c.joint == 2 && c.path == AnimPath::Translation).unwrap();
         assert_eq!(t.values.len(), 1);
         assert!((0..3).all(|i| (t.values[0][i] - [0.05, 0.0, 0.1][i]).abs() < 1e-6), "{:?}", t.values);
-        let s = ch.iter().find(|c| c.joint == 1 && c.path == AnimPath::Scale).unwrap();
+        let s = ch.iter().find(|c| c.joint == 2 && c.path == AnimPath::Scale).unwrap();
         assert!((0..3).all(|i| (s.values[0][i] - 1.0).abs() < 1e-6));
         assert!(rep["shear_residual"].as_f64().unwrap() < 1e-5);
     }

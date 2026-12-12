@@ -2,7 +2,7 @@
 
 This branch (`obscura`) is the OBSCURA channel's fork of SixNG ([holdmysocks/SixNG](https://github.com/holdmysocks/SixNG)), kept at [manol3/SixNG](https://github.com/manol3/SixNG). Base: upstream `master` at v0.49.0 plus #918 (`e78164c6`).
 
-Two patches. Both sit behind their own `sixng outfit` flag and are off by default. Without the flags, the output is byte-identical to upstream. Checked: the `--rig helpers` GLB of `a_f_x_aa_local_swim_mixed_high_00 --look 1` with the walk clip hashes `39f80846…3764`, the same as the upstream `e78164c6` build (the review's comparison, Gate G-59829), and still does after round 3 (Gate G-59859). Without the flag, the `--anim-only` face clip export (`cb2d92ec…ef73`) and the male `--look 31` walk export (`28561e24…c84d`) are byte-identical across rounds 1 to 3; they were not compared with an upstream build.
+Three patches. Each sits behind its own `sixng outfit` flag and is off by default. Without the flags, the output is byte-identical to upstream. Checked: the `--rig helpers` GLB of `a_f_x_aa_local_swim_mixed_high_00 --look 1` with the walk clip hashes `39f80846…3764`, the same as the upstream `e78164c6` build (the review's comparison, Gate G-59829), and still does after round 3 (Gate G-59859). Without the flag, the `--anim-only` face clip export (`cb2d92ec…ef73`) and the male `--look 31` walk export (`28561e24…c84d`) are byte-identical across rounds 1 to 3; they were not compared with an upstream build.
 
 Nearly all of the code is in one new file, `crates/sixng-core/src/obscura.rs`. Upstream files get small hooks marked `OBSCURA patch A` / `OBSCURA patch B`, so a merge conflict stays small. The fix round of 12 December 2026 answered the review in `REVIEW-FORK-PATCHES-SOL.md` (Obscurios workspace). It was started as a work-in-progress branch, stopped, then finished, built and measured as round 3; every number below is from round 3.
 
@@ -95,6 +95,31 @@ The export report gains `anim_morphs`: {`meshes_kept`, `morph_channels`, `normal
 - `flagged_face_glb_has_unique_names_valid_normals_and_no_empty_arrays`: writes a head-plus-teeth GLB with a zero normal, then checks no duplicate target name across meshes, the head names exact, the teeth prefixed, unit normals, no `materials` key and an unchanged BIN chunk.
 - `drop_empty_arrays_leaves_other_glbs_alone`
 
+## Patch C: `--bake-rigs` (the game's run-time rig, baked per clip frame)
+
+**Flag:** `sixng outfit ... --clip ... --bake-rigs` (native rig only; refused with `--rig clean|simple|helpers`, with `--pose`, without a clip, and for clips with facial control tracks). `--bake-no-legacy` (only with `--bake-rigs`) leaves the `canonical@legacy` rigs out, for comparisons. Branch `obscura-bake`; working notes, every measurement and what is left: `BAKE.md`.
+
+**Problem.** SixNG runs the game's `RIG0` rig programs once, at the rest pose, and its clips move only the joints the clip keys. The helper joints the game moves every frame (`BM_`, `MH_`, `RB_`, `SEC_`, the garments' `GM_`) stay still, so clothes drift against the body.
+
+**What the flag does.**
+1. Per clip frame: clean native locals, the clip's keys, then every rig the parts' rig sets list in `identity`, `deformation`, `deformation[1]` and `deformation[2]`, in one priority order (ties: group, then listing order), on one joint namespace shared by all parts. Per-LOD variants (`LOD2_...`, `..._LOD2_...`) are left out. Rigs SixNG runs at rest that no rig set lists (mouth, teeth, the generic garment surface rig) are added. Model transforms use the game's per-axis scale rule.
+2. Every baked joint that is not part of the all-`SKEL_` skeleton hangs from its nearest all-`SKEL_` ancestor and gets full local translation, rotation and scale channels (constant ones as one key). No joint keeps a scaled parent, so Blender, glTF and Unreal skin alike. Inverse binds and rest node transforms are the normal export's; the kept `SKEL_` channels are the clip's, unchanged, so one shared body clip library still fits.
+3. Own joints no rig moves, and accessories that `attach_accessories` re-parents, ride their parent rigidly, as without the flag.
+4. The run-time evaluator: `parse_rig_full` keeps every list entry and kind; block `0x57` is the distance between two points; `0x86` reads its fourth count (scalar entries after the rotations, 4-byte deltas after the rotation deltas) and every `0x86` block's span is checked against that layout. Dictionaries `canonical@legacy` (found next to `canonical@source`) and `pipelined@source` (found next to `generated@source`) are loaded; nothing new is written to the work index. `parse_rig`, `Rig::run*` and every default path keep their old reading.
+5. Fails loudly: unknown block types (rigs with `0x44` or `0x47`, the arm against chest collision rigs, are skipped with a warning), unknown input kinds, a rig reading a bone the person lacks when its output reaches a skinned joint or a later rig (otherwise skipped and reported), unreadable dictionaries, a broken `0x86` span, and parts that place one exported joint differently. Two rigs of one priority writing one channel are reported (`same_priority_overlaps`).
+
+The export report gains `bake_rigs` (the schedule with priority, group, rig, owner and dictionary; skipped rigs; left-out LOD variants and groups; reparented and rigid joints; `bind_check`: each run-time rig against its input and every vertex against SixNG's rest at the default pose) and, per clip, `bake_rigs` (frames, baked joints, channels, keys, `SKEL_` forward-kinematics gap, shear residual, output kinds, float inputs read as zero, same-priority overlaps).
+
+**Measured** (12 and 13 December 2026; details and tables in `BAKE.md`):
+- Without the flag: s20 (`a_f_x_aa_junkie_mixed_mixed_low_00 --look 0`, walk and idle) byte-identical to the frozen `fork-4a67cd1e` build.
+- Default pose: every pose rig returns its input (worst 0.001 mm; legacy `Core` 0.015 degrees female, 0.05 male). Body skin within 0.02 to 0.08 mm of SixNG's rest; rigs SixNG never runs at rest (heels, glasses, some garment shapes) move feet, shoes and accessories by up to 20 mm.
+- Legacy off against on (s20 walk): joints up to 45.9 mm (`MH_L_HipFront`), upper body skin up to 35.8 mm, jeans 20.7 mm, tank top 11.0 mm.
+- Fit: the s20 back waistband is not 0 (walk 167 point-frames against 182 native, shallower; idle 33 against 418). Fixed `check.py`: baked s20 27 raw against native 12 and helpers 9. Of the 20 people, 17 bake and 10 of those pass (native 16 of 20, helpers 15); better than helpers on s02, s04, s06 and s16, much worse on tops over bottoms in the walk (s13 198, s05 162). **Not ready for films.**
+
+**Files:** `crates/sixng-core/src/obscura_bake.rs` (new); `crates/sixng-core/src/bodyshape.rs` (patch C section at the end, the `exec` split of `run_with_controls`, `0x57` and the `0x86` fourth list behind `fixed`, `mouth_rig_path_for`, a few helpers made `pub(crate)`); `crates/sixng-core/src/export.rs` (`ped_skin`: the rest body rig paths and `obscura_bake::capture`); `crates/sixng-core/src/outfit.rs` (switch read and guards, `plan`, `bind_check` and `reparent` after `attach_accessories`, `bake_clip` after `clip_channels`, the report); `crates/sixng-core/src/lib.rs`; `crates/sixng-cli/src/main.rs` (two flags, guards, `obscura_bake::enter` scope).
+
+**Tests** (`cargo test -p sixng-core --lib obscura_bake`): `distance_block_0x57_runs_only_in_the_bake`, `additive_block_reads_its_fourth_list`, `additive_block_with_the_wrong_span_fails_loudly`, `legacy_dictionary_is_routed_and_probed_next_to_canonical`, `collision_blocks_skip_their_rig_and_other_unknown_blocks_fail`, `missing_bone_input_and_unknown_input_kind_fail_loudly`, `lower_detail_variants_are_left_out`, `skel_joint_under_a_helper_is_not_kept`, `parts_placing_one_joint_differently_fail_loudly`, `two_rigs_of_one_priority_on_one_joint_are_reported_and_run_in_order`, `baked_channels_reproduce_the_rig_result_under_the_skel_parent`.
+
 ## Carrying the patches onto a new upstream tag
 
 On every upstream release (the author tags almost daily):
@@ -114,7 +139,9 @@ On every upstream release (the author tags almost daily):
      - `rep["anim_morphs"]` and `rep["rig"]["keep_secondary"]`.
    - `crates/sixng-cli/src/main.rs`: the two fields at the end of `Cmd::Outfit`, the same two names in its destructuring, and the guard lines and `obscura::enter` scope at the top of the `Cmd::Outfit` arm.
 
-   `grep -n "obscura::" crates` lists every hook.
+   - Patch C: `crates/sixng-core/src/bodyshape.rs` (its patch C section, the `exec` split and the `fixed` arms in `0x86` and `0x57`), `export.rs` (`ped_skin`: `rest_paths`, `bake_rest_body`, the `obscura_bake::capture` block), `outfit.rs` (the `bake_sw` block, `bake_plan` after `attach_accessories`, `bake_clip` after `clip_channels`, `rep["bake_rigs"]`), `lib.rs` and the two CLI flags.
+
+   `grep -n "obscura::\|obscura_bake" crates` lists every hook.
 4. Check upstream's own changes against the patches. Did helpers mode change which joints it keeps, or start keeping `SEC_*` itself? Did the anim-only path, the morph-channel writer or the empty-materials output change? Then adapt or retire the patch.
 5. Build and test through PC Gate: `cargo test --workspace`, then `cargo build --release -p sixng-cli -p sixng-gui`.
 6. Rerun the regression checks with the new `target\release\sixng.exe`:

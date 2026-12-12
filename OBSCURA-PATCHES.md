@@ -97,7 +97,7 @@ The export report gains `anim_morphs`: {`meshes_kept`, `morph_channels`, `normal
 
 ## Patch F: `--face-layers` and `--anim-sibling-meshes` (faces, branch `obscura-face`)
 
-Both act only with `--anim-only --anim-morphs` and are refused without them. Without the flags the output is byte-identical: the face clip `face@face_human@gen_male@blinks/gm_full_01` of `a_f_x_aa_junkie_mixed_mixed_low_00 --look 0` with `--anim-only --anim-morphs` hashes the same as the frozen `fork-4a67cd1e` build's, and so does an `--anim-only` walk without `--anim-morphs` exported by both builds (Obscurios `gta6-face\results\default-output.json`, Gate G-60310 to G-60312).
+Both act only with `--anim-only --anim-morphs` and are refused without them. Without the flags the output is byte-identical: the face clip `face@face_human@gen_male@blinks/gm_full_01` of `a_f_x_aa_junkie_mixed_mixed_low_00 --look 0` with `--anim-only --anim-morphs` hashes the same as the frozen `fork-4a67cd1e` build's, and so does an `--anim-only` walk without `--anim-morphs` exported by both builds (Obscurios `gta6-face\results\default-output.json`, Gate G-60321, G-60323 and G-60324).
 
 Code: `crates/sixng-core/src/obscura_face.rs` (new). Hooks: `lib.rs` (`pub mod obscura_face;`); `outfit.rs`: `add_facial_rigs`, `eval_facial_clip` and `add_facial_expressions` each split into a wrapper plus a `*_from` / `eval_facial_controls` function that takes control tracks (same logic), the `face_layers` block right after the clip loop, the `siblings_of_root_joint` line after `drop_empty_top_level_arrays`, and `rep["face_layers"]`; `sixng-cli/src/main.rs`: the two flags, their guards and the `obscura_face::enter` scope.
 

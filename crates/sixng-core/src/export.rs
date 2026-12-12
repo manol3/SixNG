@@ -6173,7 +6173,9 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
         // falling back to the generic garment surface rig if the drawable has
         // no `rigsets` registry entry.
         let mut garment: Vec<Option<[f32; 16]>> = Vec::new();
+        let mut bake_rest_body: Vec<(String, String)> = Vec::new(); // OBSCURA patch C
         if !o.body_shape.is_empty() && animal.is_none() {
+            let mut rest_paths: Vec<(String, String)> = Vec::new(); // OBSCURA patch C
             let root = game_root(a);
             let inputs = crate::bodyshape::input_values(&o.body_shape);
             let mut rigs: Vec<&crate::bodyshape::Rig> = Vec::new();
@@ -6183,6 +6185,7 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
                     Ok(rig) => {
                         rigs.push(rig);
                         body_ran = true;
+                        rest_paths.push(("generated@source".into(), crate::bodyshape::rig_path(female).into()));
                     }
                     Err(err) => item.warnings.push(format!("body shape: {err}; neutral body exported")),
                 }
@@ -6190,12 +6193,14 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
             if let Ok(mouth) = crate::bodyshape::get_mouth_for(&root, dname) {
                 if mouth.inputs.keys().any(|h| inputs.contains_key(h)) {
                     rigs.push(mouth);
+                    rest_paths.push(("canonical@source".into(), crate::bodyshape::mouth_rig_path_for(dname).into()));
                 }
             }
             if !child {
                 if let Ok(teeth) = crate::bodyshape::get_teeth(&root) {
                     if teeth.inputs.keys().any(|h| inputs.contains_key(h)) {
                         rigs.push(teeth);
+                        rest_paths.push(("canonical@source".into(), crate::bodyshape::teeth_rig_path().into()));
                     }
                 }
             }
@@ -6215,6 +6220,7 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
             if !rigs.is_empty() || run_garment_chain {
                 match crate::bodyshape::pose_chain(&p.bones, &rigs, &inputs) {
                     Some(posed) => {
+                        bake_rest_body = rest_paths.clone(); // OBSCURA patch C
                         j.iter_mut().zip(&posed.matrices).for_each(|(j, m)| j.pose = Some(*m));
                         if run_garment_chain {
                             if !garment_rigs_loaded.is_empty() {
@@ -6239,6 +6245,21 @@ fn ped_skin(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &crate::drawable::Dr
                     None => item.warnings.push("body shape: shared skeleton has bones without a bind pose; neutral body exported".into()),
                 }
             }
+        }
+        // OBSCURA patch C (`--bake-rigs`): what the per-frame bake needs.
+        if crate::obscura_bake::current().bake && animal.is_none() {
+            let layer = o.part_layers.get(&dname.to_ascii_lowercase());
+            crate::obscura_bake::capture(crate::obscura_bake::PartCapture {
+                name: dname.to_string(),
+                ped: p.bones.clone(),
+                own: skeleton.to_vec(),
+                child,
+                inputs: crate::bodyshape::input_values(&o.body_shape),
+                rest_body: bake_rest_body,
+                rest_garment: out.garment_rigs.clone(),
+                upper_src: layer.and_then(|l| l.rig_source_upper.clone()),
+                lower_src: layer.and_then(|l| l.rig_source_lower.clone()),
+            });
         }
         let ped_joints = j.len();
         j.extend(skeleton.iter().map(|b| joint(b, n_ped)));

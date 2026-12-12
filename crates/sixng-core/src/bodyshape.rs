@@ -144,7 +144,7 @@ fn normed<const N: usize>(v: [f32; N]) -> [f32; N] {
         v
     }
 }
-fn conj(q: Quat) -> Quat {
+pub(crate) fn conj(q: Quat) -> Quat {
     [-q[0], -q[1], -q[2], q[3]]
 }
 fn dot4(a: Quat, b: Quat) -> f32 {
@@ -189,7 +189,7 @@ impl Rig {
     /// Run the program with facial control channels (`t == 4` reads axis 0,
     /// `t == 5` reads axis 1 of 2-D `FACIAL_TRANSLATION` controls).
     pub fn run_with_controls(&self, locals: &HashMap<u32, Trs>, floats: &HashMap<u32, f32>, controls: &HashMap<u32, [f32; 2]>) -> Vec<(Channel, [f32; 4])> {
-        let mut r = Regs(vec![0f32; self.registers + 8]);
+        let mut r = Regs(vec![0f32; self.register_count()]);
         for (h, &reg) in &self.inputs {
             r.p(reg, &[floats.get(h).copied().unwrap_or(0.0)]);
         }
@@ -211,6 +211,31 @@ impl Rig {
                 _ => {}
             }
         }
+        self.exec(&mut r, false);
+        self.bone_out
+            .iter()
+            .map(|c| {
+                let v: [f32; 4] = r.g(c.reg);
+                (*c, if c.t == 1 { v } else { [v[0], v[1], v[2], 0.0] })
+            })
+            .collect()
+    }
+
+    /// OBSCURA patch C: run the blocks on a register file the caller filled.
+    /// `fixed` reads the fourth (scalar) list of `0x86` and evaluates `0x57`;
+    /// the default paths pass `false` and keep their old reading.
+    pub(crate) fn exec_regs(&self, regs: Vec<f32>, fixed: bool) -> Vec<f32> {
+        let mut r = Regs(regs);
+        self.exec(&mut r, fixed);
+        r.0
+    }
+
+    /// OBSCURA patch C: size of the register file `exec_regs` expects.
+    pub(crate) fn register_count(&self) -> usize {
+        self.registers + 8
+    }
+
+    fn exec(&self, r: &mut Regs, fixed: bool) {
         let p = &self.prog;
         let h = |o: usize| u16_at(p, o).unwrap_or(0);
         let w = |o: usize| u32_at(p, o).unwrap_or(0) as usize;
@@ -407,13 +432,24 @@ impl Rig {
                     // weight == 0, dst still receives src (e.g. initializing
                     // garment accumulator registers from constant zero/identity
                     // registers without clobbering src).
+                    // OBSCURA patch C: with `fixed`, a fourth count at +6
+                    // adds scalar entries after the rotations (6 bytes each,
+                    // before all deltas) and 4-byte deltas after the
+                    // rotation deltas: dst = src + weight * delta.
                     let (nt, ns, nq) = (h(o) as usize, h(o + 2) as usize, h(o + 4) as usize);
-                    let n = nt + ns + nq;
+                    let n4 = if fixed { h(o + 6) as usize } else { 0 };
+                    let n = nt + ns + nq + n4;
                     let mut d = o + 8 + 6 * n;
                     for i in 0..n {
                         let (src, wr, dst) = (h(o + 8 + 6 * i), h(o + 8 + 6 * i + 2), h(o + 8 + 6 * i + 4));
-                        let rot = i >= nt + ns;
                         let wv = r.s(wr);
+                        if i >= nt + ns + nq {
+                            let v = r.s(src);
+                            r.p(dst, &[if wv != 0.0 { v + wv * f(d) } else { v }]);
+                            d += 4;
+                            continue;
+                        }
+                        let rot = i >= nt + ns;
                         if rot {
                             let q: Quat = r.g(src);
                             let out = if wv != 0.0 {
@@ -434,16 +470,16 @@ impl Rig {
                         d += if rot { 16 } else { 12 };
                     }
                 }
+                // OBSCURA patch C: distance between two points (a, b, dst);
+                // `parse_rig` never admits it, so only the bake reaches it
+                0x57 if fixed => {
+                    let (a, b): ([f32; 3], [f32; 3]) = (r.g(h(o)), r.g(h(o + 2)));
+                    let v = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    r.p(h(o + 4), &[dot3(v, v).sqrt()]);
+                }
                 _ => {}
             }
         }
-        self.bone_out
-            .iter()
-            .map(|c| {
-                let v: [f32; 4] = r.g(c.reg);
-                (*c, if c.t == 1 { v } else { [v[0], v[1], v[2], 0.0] })
-            })
-            .collect()
     }
 }
 
@@ -1003,8 +1039,8 @@ pub fn input_values(controls: &[(String, f32)]) -> HashMap<u32, f32> {
     m
 }
 
-type Quat = [f32; 4];
-fn qmul(a: Quat, b: Quat) -> Quat {
+pub(crate) type Quat = [f32; 4];
+pub(crate) fn qmul(a: Quat, b: Quat) -> Quat {
     let [ax, ay, az, aw] = a;
     let [bx, by, bz, bw] = b;
     [aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz]
@@ -1059,13 +1095,13 @@ pub(crate) fn to_trs(m: &[f32; 16]) -> ([f32; 3], Quat, [f32; 3]) {
     ([a(0, 3), a(1, 3), a(2, 3)], m2q(r), s)
 }
 /// Rotate v by the unit quaternion q.
-fn qrot(q: Quat, v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn qrot(q: Quat, v: [f32; 3]) -> [f32; 3] {
     let [x, y, z, w] = q;
     // t = 2 (q.xyz x v); v' = v + w t + q.xyz x t
     let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])];
     [v[0] + w * t[0] + (y * t[2] - z * t[1]), v[1] + w * t[1] + (z * t[0] - x * t[2]), v[2] + w * t[2] + (x * t[1] - y * t[0])]
 }
-fn from_trs(t: [f32; 3], q: Quat, s: [f32; 3]) -> [f32; 16] {
+pub(crate) fn from_trs(t: [f32; 3], q: Quat, s: [f32; 3]) -> [f32; 16] {
     let n = (q.iter().map(|x| x * x).sum::<f32>()).sqrt().max(1e-12);
     let [x, y, z, w] = q.map(|v| v / n);
     let r = [[1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)], [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)], [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)]];
@@ -1117,7 +1153,7 @@ fn changed(a: &[f32], b: &[f32]) -> bool {
 /// (per axis). So a helper bone's scale reaches the bones under it, in each
 /// bone's own axes, without the shear a matrix product would add. A vertex
 /// is then rotation * (scale * (inverse bind * vertex)) + translation.
-fn compose((pt, pq, ps): Trs, (lt, lq, ls): Trs) -> Trs {
+pub(crate) fn compose((pt, pq, ps): Trs, (lt, lq, ls): Trs) -> Trs {
     let r = qrot(pq, [ps[0] * lt[0], ps[1] * lt[1], ps[2] * lt[2]]);
     ([pt[0] + r[0], pt[1] + r[1], pt[2] + r[2]], qmul(pq, lq), [ps[0] * ls[0], ps[1] * ls[1], ps[2] * ls[2]])
 }
@@ -1528,6 +1564,15 @@ fn load_face(game_root: &Path, path: &str) -> Result<Rig, String> {
     parse_rig(blob).ok_or_else(|| format!("{path}: unexpected RIG0 layout"))
 }
 
+/// OBSCURA patch C: the mouth rig path `get_mouth_for` loads for a ped name.
+pub fn mouth_rig_path_for(name: &str) -> &'static str {
+    match crate::pedskel::source_for(name) {
+        "ambient_kidbody" => mouth_kid_rig_path(),
+        "ambient_infantbody" => mouth_infant_rig_path(),
+        _ => mouth_rig_path(),
+    }
+}
+
 /// The canonical human mouth rig (`Mouth_Shapes_Male`, cached on success).
 pub fn get_mouth(game_root: &Path) -> Result<&'static Rig, String> {
     static R: RetryOnce<Rig> = RetryOnce::new();
@@ -1653,7 +1698,7 @@ struct AssetRigSetsCache {
 /// Asset GUID -> `PROP_RIGSETS` (`0xa2c6e7b9`) rig-set hashes from `packs.rpf`'s
 /// `20e0f6ed` asset registries (built once and cached in
 /// `<work>/index/garment_rigsets.json`).
-fn asset_rigsets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, String> {
+pub(crate) fn asset_rigsets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, String> {
     static T: RetryOnce<HashMap<u64, Vec<u32>>> = RetryOnce::new();
     T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;
@@ -1774,7 +1819,7 @@ pub fn select_garment_rig_paths(table: &HashMap<u32, Vec<RigSetEntry>>, rigset_h
 /// `GarmentCull*` rig sets whose `GarmentSurface*Cull*` rigs copy `GM_U01_*`
 /// helper bones (populated by the `_full` twin's `*_Upper_GarmentSurface_*`
 /// rigs) onto the drawable's `GM_CULL_*` bones.
-fn garment_rig_hashes(assets: &HashMap<u64, Vec<u32>>, drawable_name: &str) -> Vec<u32> {
+pub(crate) fn garment_rig_hashes(assets: &HashMap<u64, Vec<u32>>, drawable_name: &str) -> Vec<u32> {
     let mut hashes = assets.get(&asset_id(drawable_name)).cloned().unwrap_or_default();
     if let Some((prefix, _)) = drawable_name.split_once("_cull_") {
         let full = format!("{prefix}_full");
@@ -2230,6 +2275,247 @@ pub fn drawable_uses_extra_controls(game_root: &Path, drawable_name: &str, contr
     }
     let Ok(rigs) = garment_rigs_for(game_root, drawable_name) else { return false };
     rigs.iter().any(|(_, r)| rig_uses_inputs(r, &inputs))
+}
+
+// ---------------------------------------------------------------------------
+// OBSCURA patch C (`sixng outfit --bake-rigs`, `obscura_bake.rs`): a rig
+// parsed with every list entry and every block the bake evaluates, and the
+// third human rig dictionary (`canonical@legacy`). `parse_rig`, `Rig::run*`
+// and the dictionaries above are unchanged, so exports without the flag
+// keep their bytes.
+// ---------------------------------------------------------------------------
+
+/// One entry of a rig's input or output list as stored: channel type (0
+/// translation, 1 rotation, 2 scale, 3 scalar, 4 and 5 facial axes), list
+/// kind (inputs: 1 float, 3 bone; outputs: 3 bone and others), register and
+/// name hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoEntry {
+    pub t: u8,
+    pub kind: u8,
+    pub reg: u16,
+    pub hash: u32,
+}
+
+/// A rig parsed for the bake: the program, its full input and output lists,
+/// its block types and the size check of its `0x86` blocks.
+#[derive(Clone, Debug)]
+pub struct FullRig {
+    pub rig: Rig,
+    pub inputs: Vec<IoEntry>,
+    pub outputs: Vec<IoEntry>,
+    pub block_types: Vec<u8>,
+    /// `0x86` blocks whose span matches the four-list layout / all `0x86`
+    /// blocks / those with a fourth count.
+    pub additive_layout: (usize, usize, usize),
+}
+
+/// Block types the bake evaluates: the default set plus `0x57` (distance).
+pub const BAKE_BLOCKS: &[u8] = &[
+    0x20, 0x21, 0x22, 0x24, 0x25, 0x40, 0x41, 0x42, 0x43, 0x45, 0x46, 0x48, 0x4b, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x60, 0x61, 0x62, 0x70, 0x71, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86,
+];
+
+/// Why the bake cannot run a rig.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FullRigError {
+    /// Block types the bake does not evaluate (sorted, distinct).
+    Unsupported(Vec<u8>),
+    /// The blob is not a RIG0 the parser understands, or a block breaks its layout.
+    Layout(String),
+}
+
+impl std::fmt::Display for FullRigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FullRigError::Unsupported(t) => write!(f, "unsupported block types {}", t.iter().map(|x| format!("0x{x:02x}")).collect::<Vec<_>>().join(", ")),
+            FullRigError::Layout(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+/// Parse a RIG0 blob for the bake: every input and output entry with its
+/// kind, every block, and a fail-loud size check of each `0x86` block
+/// against the four-list layout (header of four u16 counts, 6-byte entries
+/// for all four lists, then 12-byte translation and scale, 16-byte
+/// rotation and 4-byte scalar deltas; up to 3 bytes of padding).
+pub fn parse_rig_full(b: &[u8]) -> Result<FullRig, FullRigError> {
+    let bad = |s: &str| FullRigError::Layout(s.to_string());
+    if b.get(0..4) != Some(b"RIG0".as_slice()) {
+        return Err(bad("not a RIG0 blob"));
+    }
+    let n = u32_at(b, 0x10).ok_or_else(|| bad("truncated header"))? as usize;
+    let offs: Vec<usize> = (0..n).map(|i| u32_at(b, 0x14 + 4 * i).map(|x| x as usize)).collect::<Option<_>>().ok_or_else(|| bad("truncated section table"))?;
+    let sec = |t: u32| offs.iter().copied().find(|&o| u32_at(b, o) == Some(t));
+    let (bt, inp, prog) = match (sec(SEC_BLOCKS), sec(SEC_INPUTS), sec(SEC_PROGRAM)) {
+        (Some(a), Some(c), Some(d)) => (a, c, d),
+        _ => return Err(bad("missing block, input or program section")),
+    };
+    let list = |at: usize| -> Option<Vec<IoEntry>> {
+        (0..u32_at(b, at + 8)? as usize)
+            .map(|i| {
+                let o = at + 12 + 8 * i;
+                Some(IoEntry { t: *b.get(o)?, kind: *b.get(o + 1)?, reg: u16_at(b, o + 2)?, hash: u32_at(b, o + 4)? })
+            })
+            .collect()
+    };
+    let inputs = list(inp).ok_or_else(|| bad("truncated input list"))?;
+    let outputs = match sec(SEC_OUTPUTS) {
+        Some(o) => list(o).ok_or_else(|| bad("truncated output list"))?,
+        None => Vec::new(),
+    };
+    let count = u32_at(b, bt + 8).ok_or_else(|| bad("truncated block table"))? as usize;
+    let registers = u32_at(b, bt + 12).ok_or_else(|| bad("truncated block table"))? as usize;
+    let body = prog + 8;
+    let body_end = (prog + u32_at(b, prog + 4).ok_or_else(|| bad("truncated program"))? as usize).min(b.len());
+    let code = b.get(body..body_end).ok_or_else(|| bad("program outside the blob"))?.to_vec();
+    let mut starts: Vec<(u8, usize)> = Vec::new();
+    let mut unsupported: Vec<u8> = Vec::new();
+    for i in 0..count {
+        let e = u32_at(b, bt + 16 + 4 * i).ok_or_else(|| bad("truncated block table"))?;
+        if e >> 24 == 0xff {
+            break;
+        }
+        let t = (e >> 24) as u8;
+        if !BAKE_BLOCKS.contains(&t) && !unsupported.contains(&t) {
+            unsupported.push(t);
+        }
+        starts.push((t, (e & 0xff_ffff) as usize));
+    }
+    if !unsupported.is_empty() {
+        unsupported.sort_unstable();
+        return Err(FullRigError::Unsupported(unsupported));
+    }
+    let blocks: Vec<(u8, usize, usize)> = starts.iter().enumerate().map(|(k, &(t, o))| (t, o, starts.get(k + 1).map_or(code.len(), |x| x.1).max(o))).collect();
+    let mut layout = (0, 0, 0);
+    for &(t, o, end) in &blocks {
+        if t != 0x86 {
+            continue;
+        }
+        let h = |k: usize| u16_at(&code, o + k).unwrap_or(0) as usize;
+        let (nt, ns, nq, n4) = (h(0), h(2), h(4), h(6));
+        let want = 8 + 6 * (nt + ns + nq + n4) + 12 * (nt + ns) + 16 * nq + 4 * n4;
+        layout.1 += 1;
+        layout.2 += usize::from(n4 > 0);
+        let last = end == code.len();
+        if end - o >= want && (last || end - o < want + 4) {
+            layout.0 += 1;
+        } else {
+            return Err(FullRigError::Layout(format!("0x86 block at {o:#x}: counts {nt}, {ns}, {nq}, {n4} need {want} bytes, the block spans {}", end - o)));
+        }
+    }
+    let mut block_types: Vec<u8> = blocks.iter().map(|x| x.0).collect();
+    block_types.sort_unstable();
+    block_types.dedup();
+    let rig = Rig {
+        registers,
+        inputs: inputs.iter().filter(|e| e.kind == 1).map(|e| (e.hash, e.reg)).collect(),
+        bone_in: inputs.iter().filter(|e| e.kind == 3).map(|e| Channel { t: e.t, reg: e.reg, hash: e.hash }).collect(),
+        bone_out: outputs.iter().filter(|e| e.kind == 3).map(|e| Channel { t: e.t, reg: e.reg, hash: e.hash }).collect(),
+        prog: code,
+        blocks,
+    };
+    Ok(FullRig { rig, inputs, outputs, block_types, additive_layout: layout })
+}
+
+/// The `canonical@legacy` rig dictionary of `anim.rpf` (the core body and
+/// neck rigs). It is stored next to the other rig dictionaries, so the
+/// resources around `canonical@source` in archive order are probed for
+/// `probe_path` (found once per process; nothing is written to the index).
+fn legacy_rig_dict(game_root: &Path, probe_path: &str) -> Result<&'static Resource, String> {
+    static D: RetryOnce<Resource> = RetryOnce::new();
+    D.get_or_try_init(|| {
+        face_rig_dict(game_root)?;
+        neighbour_rig_dict(game_root, "anim.facerigdict", "canonical@legacy", probe_path)
+    })
+}
+
+/// The `pipelined@source` rig dictionary (vehicles, weapons and a few
+/// shared garment bindings), stored next to `generated@source`.
+fn pipelined_rig_dict(game_root: &Path, probe_path: &str) -> Result<&'static Resource, String> {
+    static D: RetryOnce<Resource> = RetryOnce::new();
+    D.get_or_try_init(|| {
+        rig_dict(game_root)?;
+        neighbour_rig_dict(game_root, "anim.rigdict", "pipelined@source", probe_path)
+    })
+}
+
+/// Probe the resources around a known rig dictionary (its id cached in
+/// `index/<anchor_cache>`) in archive order for one holding `probe_path`.
+fn neighbour_rig_dict(game_root: &Path, anchor_cache: &str, what: &str, probe_path: &str) -> Result<Resource, String> {
+    let work = crate::names::work_dir().ok_or("no work directory")?;
+    let ixp = crate::scan::index_path(&work.join("index"), "anim.rpf");
+    let ix = crate::scan::load_index(&ixp).map_err(|e| format!("anim.rpf index ({}): {e}; index anim.rpf first", ixp.display()))?;
+    let arch = game_root.join("anim.rpf");
+    let anchor = std::fs::read_to_string(work.join("index").join(anchor_cache)).map_err(|e| format!("{what}: no {anchor_cache} cache to start from ({e})"))?;
+    let mut objs: Vec<_> = ix.entries.iter().filter(|e| e.kind == crate::classify::Kind::RageObj && !e.streams.is_empty()).collect();
+    objs.sort_by_key(|e| e.off);
+    let at = objs.iter().position(|e| e.id == anchor.trim()).ok_or_else(|| format!("{what}: the dictionary in {anchor_cache} is not in the anim.rpf index"))?;
+    for e in around(&objs, at, 8) {
+        if let Ok(r) = Resource::load_sys(&arch, e) {
+            if dict_rig(&r, probe_path).is_some() {
+                return Ok(r);
+            }
+        }
+    }
+    Err(format!("{what} rig dictionary (holding {probe_path}) not found next to the one in {anchor_cache}"))
+}
+
+/// Which resource holds a rig-set dictionary, for the bake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictRoute {
+    /// `generated@source` (`index/anim.rigdict`).
+    Generated,
+    /// `canonical@source` (`index/anim.facerigdict`).
+    Canonical,
+    /// `canonical@legacy`, found next to `canonical@source`.
+    Legacy,
+    /// `pipelined@source`, found next to `generated@source`.
+    Pipelined,
+}
+
+/// Route a rig-set dictionary name; anything else is refused.
+pub fn dict_route(dictionary: &str) -> Result<DictRoute, String> {
+    match dictionary {
+        "generated@source" => Ok(DictRoute::Generated),
+        "canonical@source" => Ok(DictRoute::Canonical),
+        "canonical@legacy" => Ok(DictRoute::Legacy),
+        "pipelined@source" => Ok(DictRoute::Pipelined),
+        other => Err(format!("rig dictionary {other} is not loaded by the bake")),
+    }
+}
+
+/// The resources probed for `canonical@legacy`: up to `k` on each side of
+/// `at` in archive order.
+pub fn around<T>(sorted: &[T], at: usize, k: usize) -> &[T] {
+    if sorted.is_empty() {
+        return sorted;
+    }
+    let at = at.min(sorted.len() - 1);
+    &sorted[at.saturating_sub(k)..(at + k + 1).min(sorted.len())]
+}
+
+/// A rig blob by its rig-set dictionary name and path, for the bake.
+pub fn rig_blob_in(game_root: &Path, dictionary: &str, path: &str) -> Result<&'static [u8], String> {
+    let d = match dict_route(dictionary).map_err(|e| format!("{path}: {e}"))? {
+        DictRoute::Generated => rig_dict(game_root)?,
+        DictRoute::Canonical => face_rig_dict(game_root)?,
+        DictRoute::Legacy => legacy_rig_dict(game_root, path)?,
+        DictRoute::Pipelined => pipelined_rig_dict(game_root, path)?,
+    };
+    dict_rig(d, path).ok_or_else(|| format!("{path} not in the {dictionary} rig dictionary"))
+}
+
+/// The bake's parse of a rig (cached per process; errors are not cached).
+pub fn get_full_rig(game_root: &Path, dictionary: &str, path: &str) -> Result<&'static FullRig, FullRigError> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), &'static FullRig>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (dictionary.to_string(), path.to_string());
+    if let Some(&r) = map.lock().unwrap().get(&key) {
+        return Ok(r);
+    }
+    let blob = rig_blob_in(game_root, dictionary, path).map_err(FullRigError::Layout)?;
+    let rig: &'static FullRig = Box::leak(Box::new(parse_rig_full(blob)?));
+    Ok(*map.lock().unwrap().entry(key).or_insert(rig))
 }
 
 #[cfg(test)]

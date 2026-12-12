@@ -2726,6 +2726,19 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     // OBSCURA switches (patches A and B), read once for this export.
     let sw = crate::obscura::current();
     let anim_morphs = anim_only && sw.anim_morphs;
+    // OBSCURA patch C (`--bake-rigs`), read once for this export.
+    let bake_sw = crate::obscura_bake::current();
+    if bake_sw.bake {
+        if rig != RigMode::Native {
+            bail!("--bake-rigs writes its own rig; use it with --rig native");
+        }
+        if pose.is_some_and(|p| !p.is_zero()) {
+            bail!("--bake-rigs: --pose is not baked");
+        }
+        if clips.is_empty() {
+            bail!("--bake-rigs needs at least one --clip");
+        }
+    }
     if anim_morphs && out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
         bail!("--anim-morphs writes a GLB; OBJ output cannot hold animation");
     }
@@ -3024,6 +3037,17 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     let attached = attach_accessories(&mut joints, &groups);
     // the head's jaw shape keys on the teeth, tongue and inner mouth
     let jaw_keys = crate::jawkeys::follow_jaw(&mut groups, &joints);
+    // OBSCURA patch C: plan the bake, check it at the default pose, then
+    // hang every baked helper from its nearest `SKEL_` joint.
+    let bake_plan = if bake_sw.bake {
+        let plan = crate::obscura_bake::plan(&crate::export::game_root(a), &groups, &maps, &joints, bake_sw).map_err(|e| anyhow::anyhow!(e))?;
+        let bind = plan.bind_check(&joints, &groups).map_err(|e| anyhow::anyhow!(e))?;
+        plan.reparent(&mut joints);
+        warnings.extend(plan.warnings.iter().cloned());
+        Some((plan, bind))
+    } else {
+        None
+    };
     // Snapshot full GM_*/BM_* skeleton before optional `--rig simple` so companion
     // `--cloth` export preserves exact garment-morph and body-shape alignment.
     let cloth_joints_snap = if cloth_out.is_some() && !anim_only {
@@ -3074,6 +3098,14 @@ pub fn export_outfit_lod_complete_with_baked_skins(
             bail!("clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip", c.short_name(), d.name);
         }
         let (mut channels, mut stats) = clip_channels(d, c, &joints);
+        // OBSCURA patch C: the run-time rigs on every frame of the clip.
+        if let Some((plan, _)) = &bake_plan {
+            if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
+                bail!("--bake-rigs: clip {} has facial control tracks; face clips are not baked", c.short_name());
+            }
+            stats["bake_rigs"] = plan.bake_clip(&joints, &mut channels).map_err(|e| anyhow::anyhow!("clip {}: {e}", c.short_name()))?;
+            stats["channels"] = channels.len().into();
+        }
         // OBSCURA patch A: keep, rebase or drop native keys on kept breast joints.
         if let Some(sr) = &sec_report {
             let (kept, rebased, dropped) = crate::obscura::apply_channel_plan(&mut channels, &sr.channel_plan);
@@ -3231,6 +3263,11 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     });
     if let Some(v) = anim_morph_report {
         rep["anim_morphs"] = v;
+    }
+    if let Some((plan, bind)) = &bake_plan {
+        let mut b = plan.report.clone();
+        b["bind_check"] = bind.clone();
+        rep["bake_rigs"] = b;
     }
     let sec_json = sec_report.as_ref().map(crate::obscura::SecondaryReport::to_json);
     if let Some(sr) = &simple_rig {

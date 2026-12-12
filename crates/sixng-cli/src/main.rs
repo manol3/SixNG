@@ -1918,6 +1918,17 @@ enum Cmd {
         /// facial morph-weight curves are written with their target names.
         #[arg(long)]
         anim_morphs: bool,
+        /// OBSCURA fork: run the game's run-time rigs (body, garment and
+        /// legacy rig programs) on every clip frame and write the helper
+        /// joints' motion as clip channels, each helper hung from its
+        /// nearest `SKEL_` joint. Native rig only; `SKEL_` channels stay
+        /// the clip's.
+        #[arg(long)]
+        bake_rigs: bool,
+        /// OBSCURA fork, with `--bake-rigs`: leave the `canonical@legacy`
+        /// rigs out (for comparisons).
+        #[arg(long)]
+        bake_no_legacy: bool,
     },
     /// The outfits of a character model, from the game's outfit list and the
     /// model's wardrobe resource (needs the `texture-users` index): per
@@ -2679,7 +2690,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, keep_secondary, anim_morphs } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, keep_secondary, anim_morphs, bake_rigs, bake_no_legacy } => {
             export::set_bake_res(*bake_res);
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             // OBSCURA fork switches (OBSCURA-PATCHES.md); both off unless given.
@@ -2694,6 +2705,14 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             // scoped to this command's thread; dropped when the arm returns
             let _obscura = sixng_core::obscura::enter(sixng_core::obscura::Switches { keep_secondary: *keep_secondary, anim_morphs: *anim_morphs });
+            // OBSCURA patch C
+            if *bake_no_legacy && !*bake_rigs {
+                anyhow::bail!("--bake-no-legacy needs --bake-rigs");
+            }
+            if *bake_rigs && sixng_core::outfit::RigMode::parse(rig)? != sixng_core::outfit::RigMode::Native {
+                anyhow::bail!("--bake-rigs writes its own rig; use it with --rig native");
+            }
+            let _bake = sixng_core::obscura_bake::enter(sixng_core::obscura_bake::BakeSwitches { bake: *bake_rigs, legacy: !*bake_no_legacy });
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let items: Vec<_> = presets

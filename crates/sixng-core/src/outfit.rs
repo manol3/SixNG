@@ -520,7 +520,20 @@ pub fn add_facial_rigs(
     if rigs.is_empty() || joints.is_empty() {
         return None;
     }
-    let controls = crate::anim::clip_facial_controls(d, c);
+    add_facial_rigs_from(channels, &crate::anim::clip_facial_controls(d, c), joints, rigs)
+}
+
+/// [`add_facial_rigs`] over control tracks already sampled (OBSCURA patch F
+/// passes the merged controls of several face clips).
+pub fn add_facial_rigs_from(
+    channels: &mut Vec<AnimChannel>,
+    controls: &[crate::anim::ClipTrack],
+    joints: &[Joint],
+    rigs: &[&crate::bodyshape::Rig],
+) -> Option<serde_json::Value> {
+    if rigs.is_empty() || joints.is_empty() {
+        return None;
+    }
     if controls.is_empty() {
         return None;
     }
@@ -688,7 +701,14 @@ pub fn eval_facial_clip(
     c: &crate::anim::Clip,
     solver: &crate::facegraph::FaceSolver,
 ) -> Option<(Vec<f32>, Vec<Vec<f32>>, usize)> {
-    let controls = crate::anim::clip_facial_controls(d, c);
+    eval_facial_controls(&crate::anim::clip_facial_controls(d, c), solver)
+}
+
+/// [`eval_facial_clip`] over control tracks already sampled (OBSCURA patch F).
+pub fn eval_facial_controls(
+    controls: &[crate::anim::ClipTrack],
+    solver: &crate::facegraph::FaceSolver,
+) -> Option<(Vec<f32>, Vec<Vec<f32>>, usize)> {
     if controls.is_empty() {
         return None;
     }
@@ -746,7 +766,18 @@ pub fn add_facial_expressions(
     solver: &crate::facegraph::FaceSolver,
     jaw_bone_animated: bool,
 ) -> Option<serde_json::Value> {
-    let (times, frames, controls_read) = eval_facial_clip(d, c, solver)?;
+    add_facial_expressions_from(morph_channels, groups, &crate::anim::clip_facial_controls(d, c), solver, jaw_bone_animated)
+}
+
+/// [`add_facial_expressions`] over control tracks already sampled (OBSCURA patch F).
+pub fn add_facial_expressions_from(
+    morph_channels: &mut Vec<crate::gltf::MorphChannel>,
+    groups: &[NodeGroup],
+    controls: &[crate::anim::ClipTrack],
+    solver: &crate::facegraph::FaceSolver,
+    jaw_bone_animated: bool,
+) -> Option<serde_json::Value> {
+    let (times, frames, controls_read) = eval_facial_controls(controls, solver)?;
     let n_frames = times.len();
     let mut meshes_driven = 0usize;
     let mut keys_driven: HashSet<usize> = HashSet::new();
@@ -3149,6 +3180,15 @@ pub fn export_outfit_lod_complete_with_baked_skins(
         clip_reports.push(stats);
         anims.push(crate::gltf::Animation { name: format!("{}/{}", d.name, c.short_name()), channels, morph_channels });
     }
+    // OBSCURA patch F (`--face-layers`): the layer clips' controls merged and solved once, as one animation.
+    let face_sw = crate::obscura_face::current();
+    let mut face_layer_report: Option<serde_json::Value> = None;
+    if let Some(spec) = face_sw.layers.as_deref() {
+        let solver = face_solver.clone().flatten();
+        let (anim, frep) = crate::obscura_face::layered_animation(spec, clips, &joints, &groups, facial_rigs.as_deref(), solver.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+        anims = vec![anim];
+        face_layer_report = Some(frep);
+    }
     // one clip: the report as before (an object); several: a list
     let clip_report = match clip_reports.len() {
         0 => serde_json::Value::Null,
@@ -3188,6 +3228,8 @@ pub fn export_outfit_lod_complete_with_baked_skins(
         let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
         // OBSCURA patch B: glTF forbids the empty `materials` array the shared writer leaves.
         let glb = if anim_morphs { crate::obscura::drop_empty_top_level_arrays(glb) } else { glb };
+        // OBSCURA patch F (`--anim-sibling-meshes`): skinned meshes beside the root joint, so Unreal's glTF reader keeps their morph-weight channels.
+        let glb = if face_sw.sibling_meshes { crate::obscura_face::siblings_of_root_joint(glb) } else { glb };
         crate::atomic::write(out, &glb)?;
         Some(glb.len())
     } else {
@@ -3231,6 +3273,9 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     });
     if let Some(v) = anim_morph_report {
         rep["anim_morphs"] = v;
+    }
+    if let Some(v) = face_layer_report {
+        rep["face_layers"] = v;
     }
     let sec_json = sec_report.as_ref().map(crate::obscura::SecondaryReport::to_json);
     if let Some(sr) = &simple_rig {

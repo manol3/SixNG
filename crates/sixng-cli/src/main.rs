@@ -1918,6 +1918,18 @@ enum Cmd {
         /// facial morph-weight curves are written with their target names.
         #[arg(long)]
         anim_morphs: bool,
+        /// OBSCURA fork, with `--anim-only --anim-morphs`: put each skinned
+        /// mesh node beside the root joint (under its non-joint parent), the
+        /// layout in which Unreal 5.9's glTF reader keeps morph-weight curves.
+        #[arg(long)]
+        anim_sibling_meshes: bool,
+        /// OBSCURA fork, with `--anim-only --anim-morphs`: merge face clips at
+        /// the level of the facial controls and solve them once, as one
+        /// animation `face_layers`. SPEC: `;`-separated `base[:at]=<clip>`,
+        /// `gaze[:at]=<clip>`, `blink:<start>=<clip>` (repeatable), and
+        /// `length=<s>`, optional `fps=<n>`; every clip also given with --clip.
+        #[arg(long, value_name = "SPEC")]
+        face_layers: Option<String>,
     },
     /// The outfits of a character model, from the game's outfit list and the
     /// model's wardrobe resource (needs the `texture-users` index): per
@@ -2679,7 +2691,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, keep_secondary, anim_morphs } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, keep_secondary, anim_morphs, anim_sibling_meshes, face_layers } => {
             export::set_bake_res(*bake_res);
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
             // OBSCURA fork switches (OBSCURA-PATCHES.md); both off unless given.
@@ -2692,8 +2704,15 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             if *anim_morphs && glb.as_deref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
                 anyhow::bail!("--anim-morphs writes a GLB; -o *.obj cannot hold animation");
             }
+            if (*anim_sibling_meshes || face_layers.is_some()) && !*anim_morphs {
+                anyhow::bail!("--anim-sibling-meshes and --face-layers need --anim-only --anim-morphs");
+            }
+            if let Some(spec) = face_layers {
+                sixng_core::obscura_face::parse_spec(spec).map_err(|e| anyhow::anyhow!(e))?;
+            }
             // scoped to this command's thread; dropped when the arm returns
             let _obscura = sixng_core::obscura::enter(sixng_core::obscura::Switches { keep_secondary: *keep_secondary, anim_morphs: *anim_morphs });
+            let _obscura_face = sixng_core::obscura_face::enter(sixng_core::obscura_face::FaceSwitches { sibling_meshes: *anim_sibling_meshes, layers: face_layers.clone() });
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let items: Vec<_> = presets

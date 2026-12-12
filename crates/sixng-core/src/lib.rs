@@ -35,6 +35,7 @@ pub mod pavement;
 pub mod pedschedules;
 pub mod outfit;
 pub mod obscura;
+pub mod obscura_face;
 pub mod peddeco;
 pub mod tattooproj;
 pub mod pedlook;

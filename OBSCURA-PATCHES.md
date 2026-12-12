@@ -95,6 +95,20 @@ The export report gains `anim_morphs`: {`meshes_kept`, `morph_channels`, `normal
 - `flagged_face_glb_has_unique_names_valid_normals_and_no_empty_arrays`: writes a head-plus-teeth GLB with a zero normal, then checks no duplicate target name across meshes, the head names exact, the teeth prefixed, unit normals, no `materials` key and an unchanged BIN chunk.
 - `drop_empty_arrays_leaves_other_glbs_alone`
 
+## Patch F: `--face-layers` and `--anim-sibling-meshes` (faces, branch `obscura-face`)
+
+Both act only with `--anim-only --anim-morphs` and are refused without them. Without the flags the output is byte-identical: the face clip `face@face_human@gen_male@blinks/gm_full_01` of `a_f_x_aa_junkie_mixed_mixed_low_00 --look 0` with `--anim-only --anim-morphs` hashes the same as the frozen `fork-4a67cd1e` build's, and so does an `--anim-only` walk without `--anim-morphs` exported by both builds (Obscurios `gta6-face\results\default-output.json`, Gate G-60310 to G-60312).
+
+Code: `crates/sixng-core/src/obscura_face.rs` (new). Hooks: `lib.rs` (`pub mod obscura_face;`); `outfit.rs`: `add_facial_rigs`, `eval_facial_clip` and `add_facial_expressions` each split into a wrapper plus a `*_from` / `eval_facial_controls` function that takes control tracks (same logic), the `face_layers` block right after the clip loop, the `siblings_of_root_joint` line after `drop_empty_top_level_arrays`, and `rep["face_layers"]`; `sixng-cli/src/main.rs`: the two flags, their guards and the `obscura_face::enter` scope.
+
+**`--face-layers <SPEC>`.** Merges several face clips at the level of the game's facial controls and runs the merged controls through the head's expression solver once, so the combination correctives see the real expression. One glTF animation, `face_layers`, replaces the per-clip ones. SPEC: `;`-separated `base[:at]=<dictionary>/<clip>` (the mood; loops; `at` = start inside the clip), `gaze[:at]=<clip>` (loops), `blink:<start>=<clip>` (repeatable; `start` = shot time), `length=<s>`, optional `fps=<n>` (60). Every clip named must also be passed with `--clip`. Policy (ours; the game's own blend priority is not decoded): every control comes from the base; the gaze layer owns `face_l_eye` and `face_r_eye`; during a blink each signed eyelid control (negative closes, positive widens) blends from the base toward the blink with `e = |blink| / max|blink|`, so the authored close peak is held exactly and the lid returns to the base. The bone channels come from the canonical face rigs over the merged controls. The report gains `face_layers` with the policy, layers, the per-frame merged eye and eyelid controls and the blink envelope.
+
+Why: the step 4 review (Obscurios `gta6-research\REVIEW-FACES-SOL.md`, section C) found the mood's wide-eye morphs opposing the blink's close morphs on every lid vertex, so layering solved clips by adding weights left a slit. Measured on two heads: with the merge the wide shape is 0.0 at every full-close key and both close shapes reach 1.0.
+
+**`--anim-sibling-meshes`.** Moves every childless, transform-free skinned mesh node that is a scene root under the parent of the skin's root joint (the non-joint wrapper). JSON chunk only; BIN chunk and channel targets unchanged; a GLB without that wrapper is returned unchanged. Why: Unreal 5.9's glTF reader keeps a skinned mesh's morph-weight channels only when the mesh node shares the root joint's parent (`InterchangeGltfTranslator.cpp`, `bReuseMeshNode`); in the default layout the face clips import without curves.
+
+**Tests** (`cargo test -p sixng-core --lib obscura`): `spec_parses_roles_times_and_rejects_bad_input`, `blink_holds_its_peak_over_a_wide_mood_and_hands_back`, `sibling_meshes_move_under_the_root_joints_parent_and_keep_the_bin`, `switches_scope_and_restore`.
+
 ## Carrying the patches onto a new upstream tag
 
 On every upstream release (the author tags almost daily):

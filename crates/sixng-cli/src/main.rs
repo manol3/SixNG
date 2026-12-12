@@ -2689,8 +2689,11 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             if *anim_morphs && !*anim_only {
                 anyhow::bail!("--anim-morphs needs --anim-only");
             }
-            sixng_core::obscura::set_keep_secondary(*keep_secondary);
-            sixng_core::obscura::set_anim_morphs(*anim_morphs);
+            if *anim_morphs && glb.as_deref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
+                anyhow::bail!("--anim-morphs writes a GLB; -o *.obj cannot hold animation");
+            }
+            // scoped to this command's thread; dropped when the arm returns
+            let _obscura = sixng_core::obscura::enter(sixng_core::obscura::Switches { keep_secondary: *keep_secondary, anim_morphs: *anim_morphs });
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let items: Vec<_> = presets

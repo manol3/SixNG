@@ -2195,6 +2195,31 @@ pub fn clean_rig(groups: &mut [NodeGroup], joints: &mut Vec<Joint>) -> Option<Si
 /// Returns `None` (leaving `groups` and `joints` unchanged) if `mode` is
 /// [`RigMode::Native`] or if the skeleton has no core `SKEL_*` humanoid bones.
 pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode: RigMode) -> Option<SimpleRigReport> {
+    simplify_rig_impl(groups, joints, mode, None, &mut None)
+}
+
+/// OBSCURA patch A: [`simplify_rig_with`] that, in [`RigMode::BakedHelpers`]
+/// with `sec_roles = Some(role per group)`, also keeps the four breast `SEC_*`
+/// joints and runs [`crate::obscura::transfer_bust_weights`]. With `None` it
+/// is exactly [`simplify_rig_with`].
+pub fn simplify_rig_with_secondary(
+    groups: &mut [NodeGroup],
+    joints: &mut Vec<Joint>,
+    mode: RigMode,
+    sec_roles: Option<&[crate::obscura::PartRole]>,
+) -> (Option<SimpleRigReport>, Option<crate::obscura::SecondaryReport>) {
+    let mut sec = None;
+    let rep = simplify_rig_impl(groups, joints, mode, sec_roles, &mut sec);
+    (rep, sec)
+}
+
+fn simplify_rig_impl(
+    groups: &mut [NodeGroup],
+    joints: &mut Vec<Joint>,
+    mode: RigMode,
+    sec_roles: Option<&[crate::obscura::PartRole]>,
+    sec_out: &mut Option<crate::obscura::SecondaryReport>,
+) -> Option<SimpleRigReport> {
     use glam::{Mat3, Mat4, Vec3};
     if mode == RigMode::Native {
         return None;
@@ -2233,8 +2258,8 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
             }
         }
     }
-    // OBSCURA patch A (`--keep-secondary`): also keep `SEC_*` joints in helpers mode.
-    let keep_sec = mode == RigMode::BakedHelpers && crate::obscura::keep_secondary();
+    // OBSCURA patch A (`--keep-secondary`): also keep the four breast `SEC_*` joints in helpers mode.
+    let keep_sec = mode == RigMode::BakedHelpers && sec_roles.is_some();
     let mut keep_new: Vec<Option<usize>> = vec![None; old_n];
     let mut kept_old: Vec<usize> = Vec::new();
     for (i, j) in joints.iter().enumerate() {
@@ -2242,7 +2267,7 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
             RigMode::Simple => is_simple_skel_bone(&j.name),
             RigMode::BakedHelpers => {
                 is_baked_helper_bone(&j.name)
-                    || (keep_sec && crate::obscura::is_secondary_bone(&j.name))
+                    || (keep_sec && crate::obscura::is_breast_secondary(&j.name))
                     || ((is_gm_joint_volume_bone(&j.name) || is_bm_joint_volume_bone(&j.name))
                         && skinned_joints[i])
             }
@@ -2309,10 +2334,7 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
             && joints[i].name.starts_with("GM_")
             && !joints[i].name.starts_with("GM_CULL_")
         {
-            keep_sec
-                .then(|| crate::obscura::secondary_target_for(i, joints, &kept_old))
-                .flatten()
-                .unwrap_or_else(|| pick_pruned_gm_target(i, ancestor_old, ancestor_new, joints, &kept_old))
+            pick_pruned_gm_target(i, ancestor_old, ancestor_new, joints, &kept_old)
         } else {
             ancestor_new
         };
@@ -2358,9 +2380,6 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
             }
         }
     }
-
-    // OBSCURA patch A: note the garment primitives while the native `GM_*` names are known.
-    let garments = keep_sec.then(|| crate::obscura::garment_prims(groups, joints));
 
     // Bake skin_mats into geometry + morph deltas and merge weights onto kept SKEL_* joints.
     let mut remapped_primitives = 0usize;
@@ -2514,10 +2533,21 @@ pub fn simplify_rig_with(groups: &mut [NodeGroup], joints: &mut Vec<Joint>, mode
         let clean_bind = orthonormalize_bind(posed).to_cols_array();
         new_joints.push(Joint { name: j.name.clone(), parent: parent_new, bind: clean_bind, pose: None });
     }
+    // OBSCURA patch A: clip-channel plan from the real frame changes, then the bust weight transfer.
+    let sec_plan = keep_sec.then(|| crate::obscura::secondary_channel_plan(joints, &new_joints, &kept_old));
     *joints = new_joints;
-    // OBSCURA patch A: garment vertices riding `SEC_*` take the body skin's weights.
-    if let Some(garments) = &garments {
-        crate::obscura::transfer_bust_weights(groups, joints, garments);
+    if let (Some(roles), Some(channel_plan)) = (sec_roles.filter(|_| keep_sec), sec_plan) {
+        let transfer = crate::obscura::transfer_bust_weights(groups, joints, roles);
+        let role_names = |r: crate::obscura::PartRole| groups.iter().zip(roles).filter(|(_, x)| **x == r).map(|(g, _)| g.name.clone()).collect::<Vec<_>>();
+        let (body_parts, garment_parts) = (role_names(crate::obscura::PartRole::BodySkin), role_names(crate::obscura::PartRole::BustGarment));
+        *sec_out = Some(crate::obscura::SecondaryReport {
+            kept_joints: joints.iter().filter(|j| crate::obscura::is_breast_secondary(&j.name)).map(|j| j.name.clone()).collect(),
+            eligible_pair: !body_parts.is_empty() && !garment_parts.is_empty(),
+            body_parts,
+            garment_parts,
+            transfer,
+            channel_plan,
+        });
     }
 
     Some(SimpleRigReport {
@@ -2693,6 +2723,12 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     if parts.is_empty() {
         bail!("no parts selected");
     }
+    // OBSCURA switches (patches A and B), read once for this export.
+    let sw = crate::obscura::current();
+    let anim_morphs = anim_only && sw.anim_morphs;
+    if anim_morphs && out.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
+        bail!("--anim-morphs writes a GLB; OBJ output cannot hold animation");
+    }
     let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
     std::fs::create_dir_all(&dir)?;
     let mut o = o.clone();
@@ -2718,6 +2754,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     let mut warnings: Vec<String> = Vec::new();
     let mut max_available_lods = 1usize;
     let mut under_report: Option<serde_json::Value> = None;
+    let mut part_roles: Vec<crate::obscura::PartRole> = Vec::new(); // OBSCURA patch A, one per group
     let main = a;
     for e in parts {
         // a content-pack part (the anatomical inserts, `packparts`) is read from its own archive
@@ -2955,6 +2992,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
             m
         }));
         part_joints.push(if skinned { b.joints } else { Vec::new() });
+        part_roles.push(crate::obscura::part_role(&pname, &b.garment_rigs, o.part_layers.get(&pname.to_ascii_lowercase()).map(|pl| pl.garment)));
         groups.push(NodeGroup { name: pname, prims });
     }
     let feet_culled = cull_footwear_masks(&mut groups, &o.part_layers);
@@ -2998,10 +3036,13 @@ pub fn export_outfit_lod_complete_with_baked_skins(
         None
     };
     // Optional `--rig clean` / `--rig helpers` / `--rig simple`.
+    let mut sec_report: Option<crate::obscura::SecondaryReport> = None;
     let simple_rig = match rig {
         RigMode::Native => None,
         RigMode::Clean | RigMode::Simple | RigMode::BakedHelpers => {
-            let rep = simplify_rig_with(&mut groups, &mut joints, rig);
+            let keep_sec = rig == RigMode::BakedHelpers && sw.keep_secondary;
+            let (rep, sec) = simplify_rig_with_secondary(&mut groups, &mut joints, rig, keep_sec.then_some(part_roles.as_slice()));
+            sec_report = sec;
             if rep.is_none() {
                 warnings.push(format!("rig={}: no core SKEL_* humanoid bones found; native skeleton kept", rig.as_str()));
             }
@@ -3033,10 +3074,11 @@ pub fn export_outfit_lod_complete_with_baked_skins(
             bail!("clip {} of {} binds no animation in this dictionary (not decoded yet); pick another clip", c.short_name(), d.name);
         }
         let (mut channels, mut stats) = clip_channels(d, c, &joints);
-        if rig == RigMode::BakedHelpers && crate::obscura::keep_secondary() {
-            let dropped = crate::obscura::drop_secondary_channels(&mut channels, &joints);
-            if dropped > 0 {
-                stats["secondary_channels_dropped"] = dropped.into();
+        // OBSCURA patch A: keep, rebase or drop native keys on kept breast joints.
+        if let Some(sr) = &sec_report {
+            let (kept, rebased, dropped) = crate::obscura::apply_channel_plan(&mut channels, &sr.channel_plan);
+            if kept + rebased + dropped > 0 {
+                stats["secondary_channels"] = serde_json::json!({"kept": kept, "rebased": rebased, "dropped": dropped});
                 stats["channels"] = channels.len().into();
             }
         }
@@ -3117,10 +3159,17 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     // writer does not drop the facial morph-weight channels with them.
     let mut anim_morph_report: Option<serde_json::Value> = None;
     if anim_only {
-        if crate::obscura::anim_morphs() {
+        if anim_morphs {
             let kept = crate::obscura::retain_morph_driven(&mut groups, &anims);
+            let renamed = crate::obscura::unique_aux_morph_names(&mut groups);
+            let normals_repaired = crate::obscura::repair_normals(&mut groups);
             let channels: usize = anims.iter().map(|an| an.morph_channels.len()).sum();
-            anim_morph_report = Some(serde_json::json!({"meshes_kept": kept, "morph_channels": channels}));
+            let renamed_prims: std::collections::BTreeSet<String> = renamed.iter().map(|(gi, pi, _, _)| groups[*gi].prims[*pi].name.clone()).collect();
+            anim_morph_report = Some(serde_json::json!({
+                "meshes_kept": kept, "morph_channels": channels, "normals_repaired": normals_repaired,
+                "renamed_targets": renamed.len(), "renamed_meshes": renamed_prims,
+                "rename_rule": "the mesh with the most targets keeps its names; other meshes' targets get the prefix <part name up to the first _>_",
+            }));
         } else {
             groups.clear();
         }
@@ -3137,6 +3186,8 @@ pub fn export_outfit_lod_complete_with_baked_skins(
         }
         let opt = crate::gltf::GlbOptions { animations: &anims, trs_joints: true, skinned_meshes_at_root: true, morph_weights: expr };
         let glb = crate::gltf::mesh_glb_with(name, &groups, &materials, &joints, extras, &opt);
+        // OBSCURA patch B: glTF forbids the empty `materials` array the shared writer leaves.
+        let glb = if anim_morphs { crate::obscura::drop_empty_top_level_arrays(glb) } else { glb };
         crate::atomic::write(out, &glb)?;
         Some(glb.len())
     } else {
@@ -3181,6 +3232,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     if let Some(v) = anim_morph_report {
         rep["anim_morphs"] = v;
     }
+    let sec_json = sec_report.as_ref().map(crate::obscura::SecondaryReport::to_json);
     if let Some(sr) = &simple_rig {
         rep["rig"] = serde_json::json!({
             "mode": rig.as_str(),
@@ -3191,6 +3243,9 @@ pub fn export_outfit_lod_complete_with_baked_skins(
             "baked_head_skin_gltf": sr.baked_head_skin_gltf,
             "remapped_primitives": sr.remapped_primitives,
         });
+        if let Some(s) = sec_json {
+            rep["rig"]["keep_secondary"] = s;
+        }
     }
     if let Some(p) = pose.filter(|p| !p.is_zero()) {
         rep["pose"] = serde_json::json!({"spec": p.spec(), "joints_turned": pose_joints_turned});

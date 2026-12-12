@@ -1905,6 +1905,19 @@ enum Cmd {
         /// `1k`, `2k`, `4k`, or `8k` (also accepts `1024`/`2048`/`4096`/`8192`).
         #[arg(long, default_value = "auto", value_parser = parse_bake_res_cli)]
         bake_res: u32,
+        /// OBSCURA fork, with `--rig helpers`: keep the `SEC_*` secondary
+        /// (breast jiggle) joints with unit-scale binds, and move pruned
+        /// breast garment helpers' weights (`GM_Bra_*_Breast*`) onto the
+        /// nearest same-side `SEC_*` joint so tops follow the breast. Clip
+        /// channels on `SEC_*` joints are dropped (their keys are local to
+        /// the pruned native parent).
+        #[arg(long)]
+        keep_secondary: bool,
+        /// OBSCURA fork, with `--anim-only`: keep the meshes whose morph
+        /// targets the clips animate (the head), without textures, so the
+        /// facial morph-weight curves are written with their target names.
+        #[arg(long)]
+        anim_morphs: bool,
     },
     /// The outfits of a character model, from the game's outfit list and the
     /// model's wardrobe resource (needs the `texture-users` index): per
@@ -2666,9 +2679,18 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 out.print(&json!({"ok": true, "results": v}));
             }
         }
-        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res } => {
+        Cmd::Outfit { character, out: glb, archive, parts, add, list, clip, anim_only, in_place, tex, lod, obj, body_shape, body_shape_preset, pose, expr, head_skin, coat, tex_remap, tint, look, hair, hair_abc, abc_space, abc_origin, abc_offset, hair_ribbons, hair_mesh, hair_density, hair_max, hair_points, hair_slots, hair_style, hair_no_guides, hair_no_settle, no_hair_under, rig, cloth, raw_textures, bake_res, keep_secondary, anim_morphs } => {
             export::set_bake_res(*bake_res);
             export::set_rig_mode(sixng_core::outfit::RigMode::Native);
+            // OBSCURA fork switches (OBSCURA-PATCHES.md); both off unless given.
+            if *keep_secondary && sixng_core::outfit::RigMode::parse(rig)? != sixng_core::outfit::RigMode::BakedHelpers {
+                anyhow::bail!("--keep-secondary needs --rig helpers");
+            }
+            if *anim_morphs && !*anim_only {
+                anyhow::bail!("--anim-morphs needs --anim-only");
+            }
+            sixng_core::obscura::set_keep_secondary(*keep_secondary);
+            sixng_core::obscura::set_anim_morphs(*anim_morphs);
             if body_shape_preset.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("list")) {
                 let presets = sixng_core::bodyshape::list_presets(&ws.game).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let items: Vec<_> = presets

@@ -2020,7 +2020,7 @@ struct AssetRigPresetsCache {
 /// Asset GUID -> `PROP_RIG_PRESETS` (`0x179c8d5c`) `890b5009` preset hashes
 /// from `packs.rpf`'s `20e0f6ed` asset registries (built once and cached in
 /// `<work>/index/asset_rig_presets.json`).
-fn asset_rig_presets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, String> {
+pub(crate) fn asset_rig_presets(game_root: &Path) -> Result<&'static HashMap<u64, Vec<u32>>, String> {
     static T: RetryOnce<HashMap<u64, Vec<u32>>> = RetryOnce::new();
     T.get_or_try_init(|| {
         let work = crate::names::work_dir().ok_or("no work directory")?;

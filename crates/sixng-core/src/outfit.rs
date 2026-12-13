@@ -3104,7 +3104,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
             if stats["facial_control_tracks"].as_u64().unwrap_or(0) > 0 {
                 bail!("--bake-rigs: clip {} has facial control tracks; face clips are not baked", c.short_name());
             }
-            stats["bake_rigs"] = plan.bake_clip(&joints, &mut channels).map_err(|e| anyhow::anyhow!("clip {}: {e}", c.short_name()))?;
+            stats["bake_rigs"] = plan.bake_clip(&joints, &mut channels, &crate::anim::clip_float_tracks(d, c)).map_err(|e| anyhow::anyhow!("clip {}: {e}", c.short_name()))?;
             stats["channels"] = channels.len().into();
         }
         // OBSCURA patch A: keep, rebase or drop native keys on kept breast joints.

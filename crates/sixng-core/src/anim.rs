@@ -796,6 +796,46 @@ pub fn clip_tracks(d: &ClipDictionary, c: &Clip) -> Vec<ClipTrack> {
     out
 }
 
+/// OBSCURA patch C: every float and two-axis control track of a clip (body
+/// controls, facial controls and others) on the clip's time line, read as
+/// `clip_facial_controls` reads the facial ones; `values[k][0..2]` hold the
+/// axes.
+pub fn clip_float_tracks(d: &ClipDictionary, c: &Clip) -> Vec<ClipTrack> {
+    let mut out: Vec<ClipTrack> = Vec::new();
+    let mut seen: std::collections::HashMap<(u32, u32), (usize, f32)> = Default::default();
+    for bd in &c.bindings {
+        let a = &d.animations[bd.animation];
+        let keys = window_keys(a, bd, c.duration);
+        if keys.is_empty() {
+            continue;
+        }
+        for tr in &a.tracks {
+            if tr.bone == 0 || !matches!(tr.value, ValueType::Float | ValueType::Vector2) || tr.frames.len() < a.frames {
+                continue;
+            }
+            let value = |f: usize| tr.frames.get(f).copied().unwrap_or([0.0; 4]);
+            match seen.get_mut(&(tr.bone, tr.kind)) {
+                Some((_, off)) if *off == bd.offset => {}
+                Some((i, off)) => {
+                    *off = bd.offset;
+                    let t = &mut out[*i];
+                    for &(f, ct) in &keys {
+                        if t.times.last().is_none_or(|&l| ct > l) {
+                            t.times.push(ct);
+                            t.values.push(value(f));
+                        }
+                    }
+                }
+                None => {
+                    seen.insert((tr.bone, tr.kind), (out.len(), bd.offset));
+                    out.push(ClipTrack { bone: tr.bone, kind: tr.kind, times: keys.iter().map(|k| k.1).collect(), values: keys.iter().map(|k| value(k.0)).collect() });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The facial control tracks (`facecontrols::FACIAL_TRANSLATION`) of a clip on
 /// the clip's time line. `values[k][0]` is the control's first axis (RIG0
 /// channel 4) and `values[k][1]` is its second axis (RIG0 channel 5) for 2-D

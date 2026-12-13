@@ -2,6 +2,37 @@
 
 Working notes of the `obscura-bake` branch (step 3 of the GTA VI plan, `3-Skill\proofs\game-route\gta6-research\FINAL-PLAN.md` in the Obscurios workspace). The patch is described in `OBSCURA-PATCHES.md`, "Patch C". Nothing here is the owner's acceptance.
 
+## Verdict of round 2 (13 December 2026, evening): STOPPED again
+
+**The owner reopened the bake on new research ("Lets do everything from the five things except watch the engine"; `5-References\Research\2026-12-13-port-tools\` in the Obscurios workspace). Five leads were tested on s05, s09, s13, s20 and s19 with the same frozen measurement and both scores. None changes the walk at the waist, and no variant clears the gate. The bake stops behind its flag; production stays on `--rig helpers` plus the shot verdict.**
+
+Each lead ran on its own on two bases: `broad-rest` (rest-relative, replays SixNG's rest within 0.001 mm) and `broad` (clean locals). Each cell: walk, largest per-object count / largest frame sum; `=` marks a file byte-identical to its base; bold is no worse than helpers on both scores.
+
+| Variant | s05 walk | s09 walk | s13 walk | s20 walk | s19 walk | s05 idle | s09 idle | s13 idle | s20 idle | s19 idle | Neutral | Clears |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| native | 14 / 39 | 14 / 14 | 40 / 42 | 10 / 16 | 6 / 6 | 10 / 16 | 7 / 7 | 18 / 18 | 5 / 6 | 0 / 0 | | |
+| helpers | 18 / 44 | 18 / 18 | 33 / 36 | 16 / 16 | 3 / 3 | 17 / 24 | 7 / 7 | 18 / 19 | 3 / 6 | 0 / 0 | | |
+| `broad-rest` | 33 / 155 | 49 / 49 | 169 / 171 | 16 / 20 | **2 / 2** | 18 / 22 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 0.001 mm | no |
+| `broad-rest+carry` | 33 / 155= | 49 / 49= | 169 / 171= | 16 / 20= | **2 / 2**= | 18 / 22 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 0.001 mm | no |
+| `broad-rest+tracks` | 33 / 155= | 49 / 49= | 169 / 171= | 16 / 20= | **2 / 2**= | 18 / 22 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 0.001 mm | no |
+| `broad-rest+garmentinputs` | 33 / 155 | 49 / 49 | 169 / 171= | 16 / 20 | **2 / 2**= | 18 / 22 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 0.001 mm | no |
+| `broad-rest+shoeheel` | 33 / 155 | 49 / 49 | 169 / 171 | 16 / 20 | **2 / 2** | 18 / 22 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 0.001 mm | no |
+| `broad-rest+heelsboth` | 33 / 155 | 49 / 49 | 169 / 171 | 16 / 20 | **2 / 2** | 18 / 22 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 0.001 mm | no |
+| `broad` | 33 / 158 | 49 / 49 | 169 / 171 | 16 / 20 | **2 / 2** | 18 / 25 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 20.118 mm | no |
+| `broad+carry` | 33 / 158= | 49 / 49= | 169 / 171= | 16 / 20= | **2 / 2**= | 18 / 25 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 20.118 mm | no |
+| `broad+tracks` | 33 / 158= | 49 / 49= | 169 / 171= | 16 / 20= | **2 / 2**= | 18 / 25 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 20.118 mm | no |
+| `broad+garmentinputs` | 33 / 158 | 49 / 49 | 169 / 171= | 16 / 20 | **2 / 2**= | 18 / 25 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 20.118 mm | no |
+| `broad+shoeheel` | 33 / 158 | 49 / 49 | 169 / 171 | 16 / 20 | **2 / 2** | 18 / 25 | 3 / 3 | 63 / 64 | 6 / 9 | 0 / 0 | 20.118 mm | no |
+| `broad+heelsboth` | 33 / 158 | 49 / 53 | 169 / 171 | 16 / 20 | **2 / 2** | 18 / 25 | 3 / 4 | 63 / 64 | 6 / 9 | 0 / 0 | 40.241 mm | no |
+
+- **Lead 1, state across frames (`+carry`): no change.** RIG0 has no time, frame-time, variable or spring block: the scheduled programs use only the 32 decoded maths, curve, blend and copy blocks (plus `0x44`/`0x47` in the skipped collision rigs). None of the float inputs the five schedules read (155 on s20) matches 18 time or frame-time names. State can only persist through names a program reads back: s19's `TightShortSleeve_TShirts_Garment_Shapes_Female` reads 12 names it writes, but what it writes does not depend on them. Carrying names and rig-written floats from frame to frame (and feeding time inputs when read) leaves all ten exports byte-identical. Springs, if any, live outside RIG0 (`deformation.secmotion.bound` writes bounds for the engine).
+- **Lead 2, body-shape tracks (`+tracks`, `+tracksset`): no change, no data.** Both test clips (female and male walk and idle) carry 24 float tracks each, all one track kind (`2deefadd`), all constant over the clip; none is a body control (`gc*`) and none is read by any scheduled rig. Feeding them leaves every export byte-identical. The archived spec's animated body controls are not in these clips.
+- **Lead 3, per-garment inputs (`+garmentinputs`): real data, no change at the waist.** GTA VI keeps per-asset rig-preset floats in its asset registry (`179c8d5c` presets, `f8586c9e` float inputs), the counterpart of GTA V's `expressionMods`; SixNG fed them only to heads. Read by scheduled rigs: the shoes' hem floats (s20 sneakers `19d0a390` into the jeans' `SlimHemAdjustment`, s09 boat shoes `58a3b8c3` into `SlimHemNoTuckAdjustment`), neckwear floats on s05 (`4afd8355`, `7e6cea33`, `19810841`, `d1bfe59b`) and compression floats (`fdbdcb37`, `cbc1bbf2`, `44f16e30`, `e1ed2327`) into contextual rigs. Effect: the s20 jeans hem moves up to 19.8 mm and the s09 chinos hem 3.5 mm over the shoes, the s05 necklace 15.5 mm; the compression floats change nothing (their context input stays zero). Scores unchanged on all five. (The s05 measured file also re-fed the head's mouth floats in the wrong order, moving head and teeth 15 mm; fixed after measuring, heads are skipped now; no checked pair covers the head.)
+- **Lead 4, the heel trap: confirmed, and already avoided.** The bake runs one copy since round 1 (per-LOD copies are left out). Running both (`+heelsboth`) doubles the heel pose: the default-pose gap on feet and shoes goes from 20.1 to 40.2 mm (s05, s09), feet and shoes move 19 to 20 mm, and s09's walk frame sum rises from 49 to 53 (idle 3 to 4). Leaving out the bare-foot heel program when a shoe carries one (`+shoeheel`) moves the shoes up to 28.6 mm and the feet under 0.1 mm; scores unchanged.
+- **Lead 5, OpenSix as a second opinion: not possible here.** OpenSix 1.7.2 (`OpenSix.exe`, 148,634,393 bytes, sha256 `f3bd1b22…c95c`) runs portably through PC Gate with nothing installed (`--version` reports 1.7.2; app data and temp redirected to scratch, nothing written there). Its command line has only `search`, `export` of archive entries and `--version`; the clip export with helper bones ("Export 30 fps" in the animation player) is in the GUI only, behind native save dialogs, which this session cannot drive. No helper-bone comparison was made. Its documentation says it also lacks the game's run-time garment inputs and picks garment programs by file name, so a comparison would mostly show selection and input differences (CHECK-1).
+
+What is left is the same as after the fix round: the regression sits in the garment pose rigs at the waist of tops over bottoms, and the likely missing pieces are the run-time cull-volume and surfel consumers, garment order and the contextual inputs that stay zero. Watching the engine (excluded by the owner this round) is the remaining way to get them.
+
 ## Verdict of the fix round (13 December 2026): STOPPED
 
 **No variant clears the gate. The bake stops here; production stays on `--rig helpers` plus the shot verdict. The code stays behind `--bake-rigs`.** The gate (the lead's stop rule after `REVIEW-BAKE-SOL.md`): one variant that replays neutral within 0.01 mm for the pose stages under test, shows no new walk regression against helpers on any of s05, s09, s13, s20 and s19 under both scores, and keeps the shot-level properties.

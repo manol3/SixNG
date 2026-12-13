@@ -1926,7 +1926,8 @@ enum Cmd {
         /// OBSCURA fork, with `--anim-only --anim-morphs`: merge face clips at
         /// the level of the facial controls and solve them once, as one
         /// animation `face_layers`. SPEC: `;`-separated `base[:at]=<clip>`,
-        /// `gaze[:at]=<clip>`, `blink:<start>=<clip>` (repeatable), and
+        /// `gaze[:at]=<clip>`, `blink:<start>[@<l>,<r>]=<clip>` (repeatable),
+        /// optional `lids=<l>,<r>` (squint per eye at a blink's full close), and
         /// `length=<s>`, optional `fps=<n>`; every clip also given with --clip.
         #[arg(long, value_name = "SPEC")]
         face_layers: Option<String>,

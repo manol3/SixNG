@@ -23,6 +23,16 @@
 //! positive widens) blends from the base value toward the blink's value with
 //! the weight `e = |blink| / max|blink|`, so the blink's authored close peak
 //! is held exactly (e = 1) and the lid returns to the base as the blink opens.
+//!
+//! Lid recipe (ours, OBSCURA lids step): `lids=<l>,<r>` gives a per-eye
+//! squint (`face_l_eye_squint`, `face_r_eye_squint`) for every blink, and
+//! `blink:<start>@<l>,<r>=<clip>` gives one blink its own. Over each blink the
+//! squint control blends from the base toward `max(base, amount)` with that
+//! side's eyelid weight `e`, so at full close it reads `max(base, amount)`:
+//! a mood that already squints that much gets nothing added, and outside the
+//! blinks the control is the base's. It goes through the solver with the rest,
+//! so the close-plus-squint correctives fire. No `lids` item and no per-blink
+//! amount (or all amounts zero): the merge is unchanged.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -81,6 +91,8 @@ pub struct Layer {
     pub role: Role,
     pub clip: String,
     pub at: f32,
+    /// A blink's own lid recipe `[left, right]` (`blink:<start>@<l>,<r>`).
+    pub squint: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,22 +100,50 @@ pub struct LayerSpec {
     pub layers: Vec<Layer>,
     pub length: f32,
     pub fps: f32,
+    /// `lids=<l>,<r>`: the squint per eye at every blink's full close (0 = none).
+    pub lids: [f32; 2],
+}
+
+/// `<l>,<r>`: two lid amounts, each finite and in 0..=2.
+fn lid_pair(item: &str, v: &str) -> Result<[f32; 2], String> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+    if parts.len() != 2 {
+        return Err(format!("face layer `{item}`: expected <left>,<right>"));
+    }
+    let mut out = [0.0f32; 2];
+    for (o, p) in out.iter_mut().zip(&parts) {
+        *o = p.parse::<f32>().map_err(|e| format!("face layer `{item}`: `{p}`: {e}"))?;
+        if !(o.is_finite() && (0.0..=2.0).contains(o)) {
+            return Err(format!("face layer `{item}`: lid amounts must be in 0..=2"));
+        }
+    }
+    Ok(out)
 }
 
 /// Parse a `--face-layers` SPEC (see the module docs).
 pub fn parse_spec(s: &str) -> Result<LayerSpec, String> {
     let mut layers = Vec::new();
-    let (mut length, mut fps) = (None, 60.0f32);
+    let (mut length, mut fps, mut lids) = (None, 60.0f32, [0.0f32; 2]);
     for item in s.split(';').map(str::trim).filter(|i| !i.is_empty()) {
         let (key, value) = item.split_once('=').ok_or_else(|| format!("face layer `{item}`: expected role[:at]=<dictionary>/<clip>"))?;
-        let (role, at) = match key.trim().split_once(':') {
-            Some((r, a)) => (r.trim(), Some(a.trim().parse::<f32>().map_err(|e| format!("face layer `{item}`: time `{a}`: {e}"))?)),
-            None => (key.trim(), None),
+        let (role, at, squint) = match key.trim().split_once(':') {
+            Some((r, a)) => {
+                let (a, sq) = match a.split_once('@') {
+                    Some((a, sq)) => (a, Some(lid_pair(item, sq)?)),
+                    None => (a, None),
+                };
+                (r.trim(), Some(a.trim().parse::<f32>().map_err(|e| format!("face layer `{item}`: time `{a}`: {e}"))?), sq)
+            }
+            None => (key.trim(), None, None),
         };
+        if squint.is_some() && role != "blink" {
+            return Err(format!("face layer `{item}`: only a blink takes its own lid amounts (@<l>,<r>)"));
+        }
         let num = |v: &str| v.trim().parse::<f32>().map_err(|e| format!("face layer `{item}`: {e}"));
         match role {
             "length" => length = Some(num(value)?),
             "fps" => fps = num(value)?,
+            "lids" => lids = lid_pair(item, value)?,
             "base" | "gaze" | "blink" => {
                 let role = match role {
                     "base" => Role::Base,
@@ -114,9 +154,9 @@ pub fn parse_spec(s: &str) -> Result<LayerSpec, String> {
                 if !clip.contains('/') {
                     return Err(format!("face layer `{item}`: the clip must be <dictionary>/<clip>"));
                 }
-                layers.push(Layer { role, clip, at: at.unwrap_or(0.0) });
+                layers.push(Layer { role, clip, at: at.unwrap_or(0.0), squint });
             }
-            other => return Err(format!("face layer role `{other}`: use base, gaze, blink, length or fps")),
+            other => return Err(format!("face layer role `{other}`: use base, gaze, blink, lids, length or fps")),
         }
     }
     let length = length.ok_or("--face-layers needs length=<seconds>")?;
@@ -134,7 +174,7 @@ pub fn parse_spec(s: &str) -> Result<LayerSpec, String> {
     if layers.iter().any(|l| !(l.at.is_finite() && l.at >= 0.0)) {
         return Err("--face-layers: every time must be zero or more".into());
     }
-    Ok(LayerSpec { layers, length, fps })
+    Ok(LayerSpec { layers, length, fps, lids })
 }
 
 fn h(name: &str) -> u32 {
@@ -175,6 +215,7 @@ pub struct LayerTracks<'a> {
 pub fn merge_controls(spec: &LayerSpec, inputs: &[LayerTracks]) -> (Vec<ClipTrack>, serde_json::Value) {
     let eyes = [h("face_l_eye"), h("face_r_eye")];
     let lids = [h("face_l_eyelid"), h("face_r_eyelid")];
+    let squints = [h("face_l_eye_squint"), h("face_r_eye_squint")];
     let n = (spec.length * spec.fps).round() as usize + 1;
     let times: Vec<f32> = (0..n).map(|i| i as f32 / spec.fps).collect();
     let base = inputs.iter().find(|l| l.layer.role == Role::Base);
@@ -190,6 +231,27 @@ pub fn merge_controls(spec: &LayerSpec, inputs: &[LayerTracks]) -> (Vec<ClipTrac
     fn find<'t>(l: &'t LayerTracks, hash: u32) -> Option<&'t ClipTrack> {
         l.tracks.iter().find(|t| t.bone == hash)
     }
+    // the lid recipe: each blink's squint amount per side (its own, else `lids`)
+    let amount = |b: &LayerTracks, side: usize| b.layer.squint.map_or(spec.lids[side], |s| s[side]);
+    let lid_recipe = blinks.iter().any(|b| amount(b, 0) > 0.0 || amount(b, 1) > 0.0);
+    for side in 0..2 {
+        if blinks.iter().any(|b| amount(b, side) > 0.0) {
+            hashes.insert(squints[side]);
+        }
+    }
+    // a blink's eyelid weight e at shot time t on one side (None outside it or without a close)
+    let blink_e = |b: &LayerTracks, lid: u32, t: f32| -> Option<f32> {
+        let local = t - b.layer.at;
+        if !(0.0..=b.duration).contains(&local) {
+            return None;
+        }
+        let bt = find(b, lid)?;
+        let peak = bt.values.iter().map(|x| x[0].abs()).fold(0.0f32, f32::max);
+        if peak < 1e-6 {
+            return None;
+        }
+        Some((sample(bt, local)[0].abs() / peak).clamp(0.0, 1.0))
+    };
     let mut out = Vec::new();
     let mut report_series: HashMap<&'static str, Vec<[f32; 2]>> = HashMap::new();
     let mut envelope = vec![0.0f32; n];
@@ -205,19 +267,20 @@ pub fn merge_controls(spec: &LayerSpec, inputs: &[LayerTracks]) -> (Vec<ClipTrac
             };
             if lids.contains(&hash) {
                 for b in &blinks {
-                    let local = t - b.layer.at;
-                    if !(0.0..=b.duration).contains(&local) {
-                        continue;
-                    }
-                    let Some(bt) = find(b, hash) else { continue };
-                    let peak = bt.values.iter().map(|x| x[0].abs()).fold(0.0f32, f32::max);
-                    if peak < 1e-6 {
-                        continue;
-                    }
-                    let bv = sample(bt, local);
-                    let e = (bv[0].abs() / peak).clamp(0.0, 1.0);
+                    let Some(e) = blink_e(b, hash, t) else { continue };
+                    let bv = sample(find(b, hash).unwrap(), t - b.layer.at);
                     v[0] = (1.0 - e) * v[0] + e * bv[0];
                     envelope[i] = envelope[i].max(e);
+                }
+            }
+            if let Some(side) = squints.iter().position(|&s| s == hash) {
+                for b in &blinks {
+                    let s = amount(b, side);
+                    if s <= 0.0 {
+                        continue;
+                    }
+                    let Some(e) = blink_e(b, lids[side], t) else { continue };
+                    v[0] = (1.0 - e) * v[0] + e * v[0].max(s);
                 }
             }
             values.push([v[0], v[1], 0.0, 0.0]);
@@ -227,6 +290,8 @@ pub fn merge_controls(spec: &LayerSpec, inputs: &[LayerTracks]) -> (Vec<ClipTrac
             x if x == eyes[1] => Some("face_r_eye"),
             x if x == lids[0] => Some("face_l_eyelid"),
             x if x == lids[1] => Some("face_r_eyelid"),
+            x if x == squints[0] => Some("face_l_eye_squint"),
+            x if x == squints[1] => Some("face_r_eye_squint"),
             _ => None,
         };
         if let Some(k) = key {
@@ -242,6 +307,13 @@ pub fn merge_controls(spec: &LayerSpec, inputs: &[LayerTracks]) -> (Vec<ClipTrac
         "times": times.iter().map(|&t| round(t)).collect::<Vec<_>>(),
         "blink_envelope": envelope.iter().map(|&x| round(x)).collect::<Vec<_>>(),
     });
+    if lid_recipe {
+        report["policy"] = serde_json::json!(format!("{} Lid recipe (ours): over each blink each eye's squint control blends from the base toward max(base, amount) with that side's eyelid weight, so a full close holds max(base, amount) and a mood's own squint is never added twice.", report["policy"].as_str().unwrap_or_default()));
+        report["lids"] = serde_json::json!({
+            "default": spec.lids,
+            "blinks": blinks.iter().map(|b| serde_json::json!({"at": b.layer.at, "squint": [amount(b, 0), amount(b, 1)], "own": b.layer.squint.is_some()})).collect::<Vec<_>>(),
+        });
+    }
     for (k, v) in report_series {
         report[k] = serde_json::json!(v.iter().map(|x| [round(x[0]), round(x[1])]).collect::<Vec<_>>());
     }
@@ -377,8 +449,16 @@ mod tests {
     fn spec_parses_roles_times_and_rejects_bad_input() {
         let s = parse_spec("base=face@a@b/mood; gaze:41=face@c/eyes; blink:1.2=face@d/blink; blink:3.4=face@d/blink; length=5").unwrap();
         assert_eq!(s.layers.len(), 4);
-        assert_eq!(s.layers[1], Layer { role: Role::Gaze, clip: "face@c/eyes".into(), at: 41.0 });
+        assert_eq!(s.layers[1], Layer { role: Role::Gaze, clip: "face@c/eyes".into(), at: 41.0, squint: None });
         assert_eq!(s.fps, 60.0);
+        assert_eq!(s.lids, [0.0, 0.0]);
+        let l = parse_spec("blink:1.2@0.4,0.25=d/blink; lids=0.3,0.1; length=5").unwrap();
+        assert_eq!(l.layers[0].squint, Some([0.4, 0.25]));
+        assert_eq!(l.lids, [0.3, 0.1]);
+        assert!(parse_spec("gaze:1@0.2,0.2=c/eyes;length=1").is_err(), "lid amounts only on a blink");
+        assert!(parse_spec("lids=0.3;length=1").is_err(), "two lid amounts");
+        assert!(parse_spec("lids=-0.1,0.2;length=1").is_err(), "negative lid amount");
+        assert!(parse_spec("blink:1@0.2,x=d/b;length=1").is_err(), "bad lid amount");
         assert!(parse_spec("base=a/b").is_err(), "length is required");
         assert!(parse_spec("base=a/b;base=c/d;length=1").is_err(), "two bases");
         assert!(parse_spec("mood=a/b;length=1").is_err(), "unknown role");
@@ -405,6 +485,36 @@ mod tests {
         assert!((get("face_jaw", 12) - 0.2).abs() < 1e-6, "the blink owns only the eyelids");
         assert!((get("face_l_eye", 5) + 0.5).abs() < 1e-6, "the gaze owns the eyes");
         assert_eq!(rep["blink_envelope"][12].as_f64().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn lid_recipe_adds_squint_over_the_blink_once() {
+        let spec = parse_spec("base=m/mood;blink:1=b/blink;blink:1.5@0.0,0.8=b/blink;lids=0.4,0.4;length=2;fps=10").unwrap();
+        // the mood squints the right eye by 0.6 and the left not at all
+        let mood = vec![track("face_l_eyelid", &[(0.0, 0.2), (10.0, 0.2)]), track("face_r_eye_squint", &[(0.0, 0.6), (10.0, 0.6)])];
+        let blink = || vec![track("face_l_eyelid", &[(0.0, 0.0), (0.2, -1.0), (0.4, 0.0)]), track("face_r_eyelid", &[(0.0, 0.0), (0.2, -1.0), (0.4, 0.0)])];
+        let inputs = vec![
+            LayerTracks { layer: &spec.layers[0], tracks: mood, duration: 10.0 },
+            LayerTracks { layer: &spec.layers[1], tracks: blink(), duration: 0.4 },
+            LayerTracks { layer: &spec.layers[2], tracks: blink(), duration: 0.4 },
+        ];
+        let (out, rep) = merge_controls(&spec, &inputs);
+        let get = |name: &str, i: usize| out.iter().find(|t| t.bone == h(name)).unwrap().values[i][0];
+        assert!((get("face_l_eye_squint", 0)).abs() < 1e-6, "before the blink: the mood's (none)");
+        assert!((get("face_l_eye_squint", 12) - 0.4).abs() < 1e-6, "full close: the recipe");
+        assert!((get("face_l_eye_squint", 11) - 0.2).abs() < 1e-6, "half close: half the recipe");
+        assert!((get("face_r_eye_squint", 12) - 0.6).abs() < 1e-6, "the mood already squints more: nothing added");
+        assert!((get("face_r_eye_squint", 17) - 0.8).abs() < 1e-6, "a blink's own amount");
+        assert!((get("face_l_eye_squint", 17)).abs() < 1e-6, "its own zero on the left");
+        assert!((get("face_l_eye_squint", 20)).abs() < 1e-6, "after: the mood again");
+        assert!((get("face_l_eyelid", 12) + 1.0).abs() < 1e-6, "the close peak is unchanged");
+        assert_eq!(rep["lids"]["blinks"][1]["squint"][1].as_f64().unwrap() as f32, 0.8);
+        // no recipe: no squint control is added and the merge is the plain one
+        let plain = parse_spec("blink:1=b/blink;length=2;fps=10").unwrap();
+        let blink = vec![track("face_l_eyelid", &[(0.0, 0.0), (0.2, -1.0), (0.4, 0.0)])];
+        let (out, rep) = merge_controls(&plain, &[LayerTracks { layer: &plain.layers[0], tracks: blink, duration: 0.4 }]);
+        assert!(out.iter().all(|t| t.bone != h("face_l_eye_squint")));
+        assert!(rep.get("lids").is_none());
     }
 
     fn glb_with(json: &serde_json::Value, bin: &[u8]) -> Vec<u8> {

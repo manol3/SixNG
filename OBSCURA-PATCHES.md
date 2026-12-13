@@ -109,6 +109,14 @@ Why: the step 4 review (Obscurios `gta6-research\REVIEW-FACES-SOL.md`, section C
 
 **Tests** (`cargo test -p sixng-core --lib obscura`): `spec_parses_roles_times_and_rejects_bad_input`, `blink_holds_its_peak_over_a_wide_mood_and_hands_back`, `sibling_meshes_move_under_the_root_joints_parent_and_keep_the_bin`, `switches_scope_and_restore`.
 
+### Patch F, lid amounts: `lids=` and `blink:<start>@<l>,<r>` (branch `obscura-lids`)
+
+13 December 2026, round 3 step 3 (the lid recipe; Obscurios `gta6-face\README.md`, "Lid recipe"). Two more `--face-layers` items, off unless given: `lids=<l>,<r>` sets a squint per eye for every blink, and `blink:<start>@<l>,<r>=<clip>` gives one blink its own. Over each blink the squint control (`face_l_eye_squint`, `face_r_eye_squint`) blends from the base toward `max(base, amount)` with that side's eyelid weight, so a full close holds `max(base, amount)`, a mood's own squint is never added twice, and outside the blinks the control is the base's. The merged controls go through the solver as before. The report gains `lids` (the amounts per blink) and the per-frame squint controls. Without these items the merge, the GLB and the policy text are unchanged: the s20 blink variant (`--face-layers`, no lid item) and an `--anim-only` walk (no new flag) are byte-identical to the frozen `fork-819b2694` build (Obscurios `gta6-face\results\lids-default-output.json`, Gate G-61629).
+
+**What it showed, and why the recipe does not use it.** A sweep through every head's solver (21 exports, squint 0 to 1 in 0.05 steps, one blink each; G-61621) found that the squint control also drives the close-plus-squint corrective (`face_225_l_eyelid_close_x_eye_squint`, `face_226_...`) at the same weight, and that corrective undoes the squint on the lid: no head that leaks at close 1.0 closes at any squint through the solver. As morph weights added after the solve, squint closes 20 of the 21 exports. The lid recipe is therefore applied after the solve, in Obscurios `gta6-face\prep_face.py`. This switch stays as the measurement tool; merging it is the lead's call.
+
+Code: `obscura_face.rs` only (`Layer.squint`, `LayerSpec.lids`, `lid_pair`, the squint branch in `merge_controls`); the CLI help line in `sixng-cli/src/main.rs`. Test: `lid_recipe_adds_squint_over_the_blink_once` (recipe at full close, half at half close, the mood's larger squint kept, a blink's own amount, nothing outside the blinks, no squint track without a recipe); `spec_parses_roles_times_and_rejects_bad_input` covers the new items. Gate: patch tests and release build G-61581 (19 passed).
+
 ## Carrying the patches onto a new upstream tag
 
 On every upstream release (the author tags almost daily):

@@ -3041,7 +3041,7 @@ pub fn export_outfit_lod_complete_with_baked_skins(
     // hang every baked helper from its nearest `SKEL_` joint.
     let bake_plan = if bake_sw.bake {
         let attached_roots: Vec<String> = attached.iter().map(|(_, root, _)| root.clone()).collect();
-        let plan = crate::obscura_bake::plan(&crate::export::game_root(a), &groups, &maps, &joints, &attached_roots, bake_sw).map_err(|e| anyhow::anyhow!(e))?;
+        let plan = crate::obscura_bake::plan(&crate::export::game_root(a), &mut groups, &maps, &mut joints, &attached_roots, bake_sw).map_err(|e| anyhow::anyhow!(e))?;
         let bind = plan.bind_check(&joints, &groups).map_err(|e| anyhow::anyhow!(e))?;
         plan.reparent(&mut joints);
         warnings.extend(plan.warnings.iter().cloned());

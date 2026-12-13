@@ -2396,8 +2396,9 @@ pub fn parse_rig_full(b: &[u8]) -> Result<FullRig, FullRigError> {
         let want = 8 + 6 * (nt + ns + nq + n4) + 12 * (nt + ns) + 16 * nq + 4 * n4;
         layout.1 += 1;
         layout.2 += usize::from(n4 > 0);
+        // up to 3 bytes of padding; after the last block only zero bytes
         let last = end == code.len();
-        if end - o >= want && (last || end - o < want + 4) {
+        if end - o >= want && (end - o < want + 4 || (last && code[o + want..end].iter().all(|&b| b == 0))) {
             layout.0 += 1;
         } else {
             return Err(FullRigError::Layout(format!("0x86 block at {o:#x}: counts {nt}, {ns}, {nq}, {n4} need {want} bytes, the block spans {}", end - o)));
